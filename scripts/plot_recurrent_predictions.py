@@ -1,6 +1,6 @@
 """Where does the recurrent policy put the peg after each episode? For a few hole poses, roll out a trained recurrent PPO checkpoint (rl2tr-*) deterministically
 for the 8-episode meta-episode and plot the final peg pose f_k (head x, y, yaw arrow; frozen at first success) after episodes k=1..8 (light -> dark), with the true hole
-(pink star + arrow) and the prior-mean hole (grey cross). Same env/eval path as rl2_peg.py (eval protocol). Hole sets: first 4 of the 512 held-out holes + 2 train holes.
+(pink star + arrow). Same env/eval path as rl2_peg.py (eval protocol). Hole sets: first 3 of the 512 held-out holes + 3 train holes.
 Usage: plot_recurrent_predictions.py <run name> <out png> [--n-held 4 --n-train 2]"""
 import json, os, sys, math
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "baselines", "ppo"))
@@ -15,7 +15,7 @@ M = cfg["fixed_tasks"]; s = int(run.rsplit("-s", 1)[1])
 cfg.update(num_envs=16, out_dir="/tmp/_unused", expert_checkpoint=f"{R}/pptr-M{M}-s{s}/final_ckpt.pt" if os.path.exists(f"{R}/pptr-M{M}-s{s}/final_ckpt.pt") else cfg["expert_checkpoint"])
 tr = Trainer(Args(**cfg))
 ck = torch.load(f"{R}/{run}/checkpoints/latest.pt", map_location=tr.dev); tr.actor.load_state_dict(ck["actor"])
-nh, nt = 4, 2
+nh, nt = 3, 3
 goals = torch.cat([tr.held_goals[:nh], tr.env.fixed_pool.to(tr.dev)[:nt]]); n = len(goals)
 goals = torch.cat([goals, goals[:1].repeat(16 - n, 1)])
 r = tr.run_episode("student", goals=goals, seed=cfg["eval_seed"], held=True)
@@ -28,8 +28,6 @@ fig, axs = plt.subplots(2, 3, figsize=(12, 7.6)); L = 0.035
 cm = matplotlib.colormaps["Blues"]
 for i, ax in enumerate(axs.flat):
     hx, hy, hy_ = H[i, 0], H[i, 1], yaw(H[i, 3:])
-    ax.plot(0, 0.3, "x", color=GREY, ms=9, mew=2, label="prior-mean hole")
-    ax.annotate("", xy=(0 + L * np.cos(math.pi / 2), 0.3 + L * np.sin(math.pi / 2)), xytext=(0, 0.3), arrowprops=dict(arrowstyle="->", color=GREY, lw=1.5))
     ax.plot(hx, hy, "*", color=PINK, ms=16, mec="k", mew=0.5, label="true hole", zorder=5)
     ax.annotate("", xy=(hx + L * np.cos(hy_), hy + L * np.sin(hy_)), xytext=(hx, hy), arrowprops=dict(arrowstyle="->", color=PINK, lw=2.2), zorder=5)
     P = F[i, :, :2]; ax.plot(P[:, 0], P[:, 1], "-", color=BLUE, lw=0.8, alpha=0.5)
@@ -40,7 +38,7 @@ for i, ax in enumerate(axs.flat):
         ax.text(px, py, str(k + 1), fontsize=6.5, ha="center", va="center", color="white" if k > 3 else "k")
     kind = "held-out" if i < nh else "train"; err = np.linalg.norm(F[i, :, :2] - H[i, :2], axis=1) * 100
     ax.set_title(f"{kind} hole {i if i < nh else i - nh}: success by episode " + "".join("1" if x else "0" for x in succ[i]) + f"\nxy error (cm): ep1 {err[0]:.1f}, ep2 {err[1]:.1f}, ep8 {err[-1]:.1f}", fontsize=8.5)
-    pts = np.vstack([P, [[hx, hy]], [[0, 0.3]]]); ctr = (pts.max(0) + pts.min(0)) / 2; half = max((pts.max(0) - pts.min(0)).max() / 2 + 0.05, 0.1)
+    pts = np.vstack([P, [[hx, hy]]]); ctr = (pts.max(0) + pts.min(0)) / 2; half = max((pts.max(0) - pts.min(0)).max() / 2 + 0.05, 0.1)
     ax.set_xlim(ctr[0] - half, ctr[0] + half); ax.set_ylim(ctr[1] - half, ctr[1] + half); ax.set_aspect("equal"); ax.grid(alpha=0.2)
     ax.set_xlabel("x (m)"); ax.set_ylabel("y (m)")
 h, l = axs[0, 0].get_legend_handles_labels(); fig.legend(h, l, frameon=False, ncol=3, loc="lower center", fontsize=9)
