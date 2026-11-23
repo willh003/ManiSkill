@@ -4,7 +4,7 @@ baseline (evalpptr-*, single-episode policy -> flat line). Rows: 4 / 8 holes; co
 import json, os, sys, numpy as np, matplotlib
 matplotlib.use("Agg"); import matplotlib.pyplot as plt
 R = "logs/runs"; BLUE, ORANGE, GREY = "#124690", "#B84A0A", "#6b6b6b"
-PP = sys.argv[3] if len(sys.argv) > 3 else "evalpptr"; seeds = {4: [2, 3, 4], 8: [1, 2, 3]}; K = np.arange(1, 9)
+PP = sys.argv[2] if len(sys.argv) > 2 else "evalpptr"; seeds = {4: [2, 3, 4], 8: [1, 2, 3]}; K = np.arange(1, 9)
 J = lambda n: json.load(open(f"{R}/{n}/results.json"))
 plt.rcParams.update({"font.size": 10, "axes.spines.top": False, "axes.spines.right": False})
 fig, axs = plt.subplots(2, 2, figsize=(10.5, 7), sharey=True, sharex=True); tab = []
