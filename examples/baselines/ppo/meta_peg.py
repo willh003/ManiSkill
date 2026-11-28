@@ -1,7 +1,7 @@
 """Multi-episode hidden-hole peg env for recurrent RL (plan: docs/claude/ideas/2026-11-17-rl2-peg-upper-bound-plan.md).
 
 A meta-episode = n_ep episodes of 100 steps on the same task (box pose), all envs in lockstep. The hole pose is hidden from the
-actor. After each episode the feedback c = hole pose - f (7-dim, raw pose difference as in icl_transformer.mk) is computed, where
+actor. After each episode the feedback c = hole pose - f (7-dim, raw pose difference as in the former ICL transformer) is computed, where
 f = peg pose at the first success of the episode (or at its last step); optional Gaussian noise on c (xy in m, yaw in rad applied
 to the quaternion part through a z-rotation of the true hole quat). The actor obs is
    [student obs (clean obs 0:35, no hole pose / radius), ep one-hot (n_ep), t/100, f (7), c (7), fb_valid]
@@ -140,7 +140,7 @@ def load_expert(path, device):
 
 
 def prior_hole_obs(o43):
-    """Expert obs with the hole moved to the prior mean box pose (x 0, y 0.3, yaw pi/2), true height (icl_tasks.PegTask.prior_obs)."""
+    """Expert obs with the hole moved to the prior mean box pose (x 0, y 0.3, yaw pi/2), true height (as the former ICL PegTask.prior_obs)."""
     o = o43.clone()
     o[:, 35:37] = torch.tensor([0.0, 0.3], device=o.device)
     o[:, 38:42] = torch.tensor([0.7071, 0.0, 0.0, 0.7071], device=o.device)

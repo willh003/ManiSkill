@@ -1,6 +1,6 @@
 #!/bin/bash
 # Generic a40 job: python -u $SCRIPT $ARGS (run from examples/baselines/ppo). usage:
-#   scripts/cluster/submit.sh examples/baselines/ppo/slurm/py_a40.sbatch --job-name=<name> --export=ALL,SCRIPT=icl_transformer.py,ARGS="--kinds fcfc ..."
+#   scripts/cluster/submit.sh examples/baselines/ppo/slurm/py_a40.sbatch --job-name=<name> --export=ALL,SCRIPT=rl2_peg.py,ARGS="..."
 #SBATCH --partition=gpu-a40
 #SBATCH --account=gpu-a40-weirdlab
 #SBATCH --gres=gpu:a40:1

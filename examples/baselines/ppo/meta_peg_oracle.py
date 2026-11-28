@@ -1,4 +1,4 @@
-"""Scripted references on MetaPeg (512 fixed eval tasks, wide_corner 'all', eval_seed 12345, same as icl_onpolicy evals).
+"""Scripted references on MetaPeg (512 fixed eval tasks, wide_corner 'all', eval_seed 12345, same as the former ICL on-policy evals).
   expert : expert with the true hole in every episode (ceiling)
   prior  : expert told the prior-mean hole in every episode (blind)
   oracle : episode 1 = prior expert, episode k>1 = expert on the hole estimate = mean of f_j + c_j over the finished episodes

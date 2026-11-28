@@ -7,7 +7,7 @@ Plan: `ideas/2026-11-17-rl2-peg-upper-bound-plan.md`. Results: `experiments/2026
   resets are manual. One meta-episode = `n_ep` x 100 steps, all envs in lockstep, same box pose (task) in every episode
   (`box_pose` reset option, offset 0). `same_init=True` resets every episode with the same seed (same robot / peg start, as in the ICL evals).
 - f = peg pose (obs 25:32) at the first success of the episode, else at step 100. Feedback c = hole pose (obs 35:42) - f (raw 7-dim difference,
-  same as `icl_transformer.mk` with `--goal-ref hole`). Noise: c[:2] += N(0, fb_noise_xy); quaternion part replaced by (z-rotation by
+  same as the former ICL `icl_transformer.mk` with `--goal-ref hole`). Noise: c[:2] += N(0, fb_noise_xy); quaternion part replaced by (z-rotation by
   N(0, fb_noise_yaw)) * true hole quat - f quat. `f_hist` / `c_hist` keep all episodes' feedback.
 - Actor obs (52 dims for 2 episodes): clean obs 0:35 (no hole pose / radius), episode one-hot, t/100, f, c, fb_valid. Holds the latest
   feedback until the next episode ends. Critic obs = actor obs + clean 43-dim obs (true hole). No reward input.

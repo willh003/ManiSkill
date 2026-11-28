@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run one arbitrary command on a GPU (scripts/cluster/submit_cmd.sh). Same first-to-start-wins prologue as icl_onpolicy.sbatch.
+# Run one arbitrary command on a GPU (scripts/cluster/submit_cmd.sh). First-to-start-wins prologue (multi-partition submit, the first copy to start cancels the rest).
 # Env: CMD_B64 = base64 of the command, run from examples/baselines/ppo; output to logs/slurm/<job name>.log
 #SBATCH -c 8
 #SBATCH --mem=60G
