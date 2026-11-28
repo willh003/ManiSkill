@@ -86,7 +86,7 @@ def parse():
 
 # ---------------------------------------------------------------------- acting
 @torch.no_grad()
-def act(agent, E, cur_g, deterministic=False):
+def act(agent, E, cur_g, deterministic=False, motor_sample=False):
     """Returns action, motor logp, goal logp (0 off choice steps), is_choice. Updates cur_g in place."""
     n = E.n
     is_choice = E.t == 0
@@ -103,7 +103,7 @@ def act(agent, E, cur_g, deterministic=False):
         mean = agent.motor_mean(E.obs, E.t_frac(), F.one_hot(cur_g, E.N).float())
     else:
         mean = agent.motor_mean(E.obs, E.t_frac(), cue=E.cue, tok=E.tok, k=E.k, target_onehot=F.one_hot(E.target, E.N).float())
-    if deterministic:
+    if deterministic and not motor_sample:
         return mean, None, logp_g, is_choice
     d = agent.motor_dist(mean)
     a = d.sample()
@@ -118,8 +118,9 @@ def g_input(g, is_choice, N):
 
 # ---------------------------------------------------------------------- evaluation
 @torch.no_grad()
-def rollout_eval(agent, E, cue, target, gamma):
-    """One deterministic K-attempt episode per sub-env (len(cue) <= E.n). Returns summed counters."""
+def rollout_eval(agent, E, cue, target, gamma, motor_sample=False):
+    """One K-attempt episode per sub-env (len(cue) <= E.n): goal choice argmax; motor mean, or sampled if motor_sample
+    (with an exact start-state restore a deterministic motor repeats its own misses identically)."""
     m = len(target)
     idx = torch.arange(m, device=E.dev)
     E.active[:] = False
@@ -133,7 +134,7 @@ def rollout_eval(agent, E, cue, target, gamma):
     first_g = torch.full((E.n,), -1, dtype=torch.long, device=E.dev)
     for _ in range(E.K * E.T_att + 1):
         live = E.active.clone()
-        a, _, _, _ = act(agent, E, cur_g, deterministic=True)
+        a, _, _, _ = act(agent, E, cur_g, deterministic=True, motor_sample=motor_sample)
         first_g = torch.where((first_g < 0) & live & (E.k == 0), cur_g, first_g)
         k0 = E.k.clone()
         o = E.step(a)
@@ -163,14 +164,16 @@ def summarize(r, K):
 
 
 @torch.no_grad()
-def evaluate(agent, E, data, n, full, gamma):
+def evaluate(agent, E, data, n, full, gamma, motor_sample=None):
+    if motor_sample is None:
+        motor_sample = hasattr(agent, "logstd") or hasattr(getattr(agent, "m", None), "logstd")
     agent.eval()
     E.set_precision(1.0)
     res = {}
     for key, x, y in eval_sets(data, n, full=full):
         parts = []
         for i in range(0, len(y), E.n):
-            parts.append(rollout_eval(agent, E, x[i:i + E.n], y[i:i + E.n], gamma))
+            parts.append(rollout_eval(agent, E, x[i:i + E.n], y[i:i + E.n], gamma, motor_sample))
         r = {k: torch.cat([p[k] for p in parts]) for k in parts[0]}
         res[key] = summarize(r, E.K)
     agent.train()

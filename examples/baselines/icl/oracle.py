@@ -81,6 +81,9 @@ class OracleAgent(nn.Module):
     def motor_mean(self, obs, tfrac, g_onehot, **kw):
         return self.m.motor_mean(obs, tfrac, g_onehot)
 
+    def motor_dist(self, mean):
+        return self.m.motor_dist(mean)
+
 
 def main():
     p = argparse.ArgumentParser()
