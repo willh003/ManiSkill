@@ -48,11 +48,10 @@ class WhiteTableSceneBuilder(TableSceneBuilder):
         super().build()
         # cheap way to un-texture table
         for part in self.table._objs:
-            for triangle in (
-                part.find_component_by_type(sapien.render.RenderBodyComponent)
-                .render_shapes[0]
-                .parts
-            ):
+            rb = part.find_component_by_type(sapien.render.RenderBodyComponent)
+            if rb is None:  # render_backend="none" (e.g. MIG slices without Vulkan): nothing to un-texture
+                continue
+            for triangle in rb.render_shapes[0].parts:
                 triangle.material.set_base_color(np.array([255, 255, 255, 255]) / 255)
                 triangle.material.set_base_color_texture(None)
                 triangle.material.set_normal_texture(None)

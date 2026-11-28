@@ -49,7 +49,7 @@ def parse():
     p.add_argument("--total_timesteps", type=int, default=30_000_000)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--gamma", type=float, default=None)
-    p.add_argument("--gae_lambda", type=float, default=0.9)
+    p.add_argument("--gae_lambda", type=float, default=0.95)
     p.add_argument("--update_epochs", type=int, default=4)
     p.add_argument("--num_minibatches", type=int, default=32)
     p.add_argument("--clip_coef", type=float, default=0.2)
@@ -87,10 +87,10 @@ def parse():
 # ---------------------------------------------------------------------- acting
 @torch.no_grad()
 def act(agent, E, cur_g, deterministic=False):
-    """Returns action, logp (motor + goal at choice steps), chosen g, is_choice. Updates cur_g in place."""
+    """Returns action, motor logp, goal logp (0 off choice steps), is_choice. Updates cur_g in place."""
     n = E.n
     is_choice = E.t == 0
-    logp = torch.zeros(n, device=E.dev)
+    logp_g = torch.zeros(n, device=E.dev)
     if agent.arch == "goal":
         if agent.agent == "privileged":
             cur_g.copy_(E.target)
@@ -99,15 +99,21 @@ def act(agent, E, cur_g, deterministic=False):
             d = agent.goal_dist(E.cue[ci], E.tok[ci], E.k[ci])
             g = d.probs.argmax(-1) if deterministic else d.sample()
             cur_g[ci] = g
-            logp[ci] = d.log_prob(g)
+            logp_g[ci] = d.log_prob(g)
         mean = agent.motor_mean(E.obs, E.t_frac(), F.one_hot(cur_g, E.N).float())
     else:
         mean = agent.motor_mean(E.obs, E.t_frac(), cue=E.cue, tok=E.tok, k=E.k, target_onehot=F.one_hot(E.target, E.N).float())
     if deterministic:
-        return mean, logp, is_choice
+        return mean, None, logp_g, is_choice
     d = agent.motor_dist(mean)
     a = d.sample()
-    return a, logp + d.log_prob(a).sum(1), is_choice
+    return a, d.log_prob(a).sum(1), logp_g, is_choice
+
+
+def g_input(g, is_choice, N):
+    """Critic goal input: the goal held during the attempt; none at choice steps, so the choice-step baseline V(s) does not
+    already contain the decision being evaluated."""
+    return F.one_hot(g, N).float() * (~is_choice).float()[:, None]
 
 
 # ---------------------------------------------------------------------- evaluation
@@ -127,7 +133,7 @@ def rollout_eval(agent, E, cue, target, gamma):
     first_g = torch.full((E.n,), -1, dtype=torch.long, device=E.dev)
     for _ in range(E.K * E.T_att + 1):
         live = E.active.clone()
-        a, _, _ = act(agent, E, cur_g, deterministic=True)
+        a, _, _, _ = act(agent, E, cur_g, deterministic=True)
         first_g = torch.where((first_g < 0) & live & (E.k == 0), cur_g, first_g)
         k0 = E.k.clone()
         o = E.step(a)
@@ -196,8 +202,9 @@ def main():
         agent.load_state_dict(own)
         print(f"init_motor: copied {n_cp} tensors from {args.init_motor}")
     motor_params = list(agent.motor.parameters()) + [agent.logstd]
-    other = [p for n_, p in agent.named_parameters() if not (n_.startswith("motor.") or n_ == "logstd")]
-    groups = [dict(params=other)]
+    critic_params = list(agent.critic.parameters())
+    other = [p for n_, p in agent.named_parameters() if not (n_.startswith("motor.") or n_ == "logstd" or n_.startswith("critic."))]
+    groups = [dict(params=critic_params)] + ([dict(params=other)] if other else [])
     if not args.freeze_motor:
         groups.append(dict(params=motor_params))
     opt = torch.optim.Adam(groups, lr=args.lr, eps=1e-5)
@@ -229,7 +236,7 @@ def main():
     b_tok, b_k = z(args.K, E.TD), z(dt=torch.long)
     b_t, b_tgt = z(), z(dt=torch.long)
     b_g, b_choice = z(dt=torch.long), z(dt=torch.bool)
-    b_a, b_logp, b_r, b_done, b_v = z(E.act_dim), z(), z(), z(), z()
+    b_a, b_logp, b_lpg, b_r, b_done, b_v = z(E.act_dim), z(), z(), z(), z(), z()
 
     def amax(step):
         return ramp(step, [f * args.total_timesteps for f in args.noise_ramp]) if args.train_noise else 0.0
@@ -255,10 +262,10 @@ def main():
         for s in range(T):
             b_obs[s], b_priv[s], b_cue[s] = E.obs, E.priv(), E.cue.half()
             b_tok[s], b_k[s], b_t[s], b_tgt[s] = E.tok, E.k, E.t_frac(), E.target
-            a, logp, is_choice = act(agent, E, cur_g)
+            a, logp, logp_g, is_choice = act(agent, E, cur_g)
             with torch.no_grad():
-                b_v[s] = agent.value(E.obs, b_priv[s], E.t_frac(), E.k_frac(), E.tok, F.one_hot(cur_g, E.N).float())
-            b_g[s], b_choice[s], b_a[s], b_logp[s] = cur_g, is_choice, a, logp
+                b_v[s] = agent.value(E.obs, b_priv[s], E.t_frac(), E.k_frac(), E.tok, g_input(cur_g, is_choice, E.N))
+            b_g[s], b_choice[s], b_a[s], b_logp[s], b_lpg[s] = cur_g, is_choice, a, logp, logp_g
             k_before = E.k.clone()
             o = E.step(a, auto_reset_data=data["train"], alpha_max=am)
             r = o["reward"]
@@ -279,8 +286,7 @@ def main():
             stats["phimax"] = max(stats["phimax"], E.phi.max().item())
             stats["nphi"] += 1
         with torch.no_grad():
-            next_v = agent.value(E.obs, E.priv(), E.t_frac(), E.k_frac(), E.tok,
-                                 F.one_hot(torch.where(E.t == 0, cur_g, cur_g), E.N).float())
+            next_v = agent.value(E.obs, E.priv(), E.t_frac(), E.k_frac(), E.tok, g_input(cur_g, E.t == 0, E.N))
             adv = torch.zeros_like(b_r)
             last = torch.zeros(n, device=dev)
             for s in reversed(range(T)):
@@ -297,45 +303,58 @@ def main():
         fl = lambda x: x.reshape(B, *x.shape[2:])
         f_obs, f_priv, f_cue, f_tok, f_k, f_t = fl(b_obs), fl(b_priv), fl(b_cue), fl(b_tok), fl(b_k), fl(b_t)
         f_tgt, f_g, f_ch, f_a, f_lp, f_adv, f_ret, f_v = fl(b_tgt), fl(b_g), fl(b_choice), fl(b_a), fl(b_logp), fl(adv), fl(ret), fl(b_v)
+        f_lpg = fl(b_lpg)
+        has_goal = agent.arch == "goal" and agent.agent != "privileged"
+        train_motor = not args.freeze_motor
+        # advantage normalization: motor over all rows, goal head over the (rare) choice rows only
+        adv_m = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
+        if has_goal and f_ch.any():
+            ac = f_adv[f_ch]
+            adv_g = (f_adv - ac.mean()) / (ac.std() + 1e-8)
         warm = it < args.critic_warmup_iters
         clipfracs, kl_stop = [], False
+        approx_kl = kl_g = pg = pg_g = torch.zeros((), device=dev)
+        ent_g = torch.zeros((), device=dev)
         for ep in range(args.update_epochs):
             perm = torch.randperm(B, device=dev)
             for i0 in range(0, B, mb):
                 j = perm[i0:i0 + mb]
-                g1 = F.one_hot(f_g[j], E.N).float()
-                if agent.arch == "goal":
-                    mean = agent.motor_mean(f_obs[j], f_t[j], g1)
-                else:
-                    mean = agent.motor_mean(f_obs[j], f_t[j], cue=f_cue[j].float(), tok=f_tok[j], k=f_k[j],
-                                            target_onehot=F.one_hot(f_tgt[j], E.N).float())
-                dm = agent.motor_dist(mean)
-                newlp = dm.log_prob(f_a[j]).sum(1)
-                ent_g = torch.zeros((), device=dev)
-                if agent.arch == "goal" and agent.agent != "privileged":
-                    ch = f_ch[j]
-                    if ch.any():
-                        jc = j[ch]
-                        dg = agent.goal_dist(f_cue[jc].float(), f_tok[jc], f_k[jc])
-                        newlp = newlp.clone()
-                        newlp[ch] = newlp[ch] + dg.log_prob(f_g[jc])
-                        ent_g = dg.entropy().mean() * ch.float().mean()
-                logratio = newlp - f_lp[j]
-                ratio = logratio.exp()
-                with torch.no_grad():
-                    approx_kl = ((ratio - 1) - logratio).mean()
-                    clipfracs.append(((ratio - 1.0).abs() > args.clip_coef).float().mean().item())
-                a_ = f_adv[j]
-                a_ = (a_ - a_.mean()) / (a_.std() + 1e-8)
-                pg = torch.max(-a_ * ratio, -a_ * ratio.clamp(1 - args.clip_coef, 1 + args.clip_coef)).mean()
-                v = agent.value(f_obs[j], f_priv[j], f_t[j], f_k[j].float() / args.K, f_tok[j], g1)
+                ch = f_ch[j]
+                loss = torch.zeros((), device=dev)
+                if train_motor and not warm:
+                    if agent.arch == "goal":
+                        mean = agent.motor_mean(f_obs[j], f_t[j], F.one_hot(f_g[j], E.N).float())
+                    else:
+                        mean = agent.motor_mean(f_obs[j], f_t[j], cue=f_cue[j].float(), tok=f_tok[j], k=f_k[j],
+                                                target_onehot=F.one_hot(f_tgt[j], E.N).float())
+                    logratio = agent.motor_dist(mean).log_prob(f_a[j]).sum(1) - f_lp[j]
+                    ratio = logratio.exp()
+                    with torch.no_grad():
+                        approx_kl = ((ratio - 1) - logratio).mean()
+                        clipfracs.append(((ratio - 1.0).abs() > args.clip_coef).float().mean().item())
+                    a_ = adv_m[j]
+                    pg = torch.max(-a_ * ratio, -a_ * ratio.clamp(1 - args.clip_coef, 1 + args.clip_coef)).mean()
+                    loss = loss + pg
+                if has_goal and not warm and ch.any():
+                    jc = j[ch]
+                    dg = agent.goal_dist(f_cue[jc].float(), f_tok[jc], f_k[jc])
+                    lr_g = dg.log_prob(f_g[jc]) - f_lpg[jc]
+                    rg = lr_g.exp()
+                    with torch.no_grad():
+                        kl_g = ((rg - 1) - lr_g).mean()
+                    a_ = adv_g[jc]
+                    pg_g = torch.max(-a_ * rg, -a_ * rg.clamp(1 - args.clip_coef, 1 + args.clip_coef)).mean()
+                    ent_g = dg.entropy().mean()
+                    loss = loss + pg_g - args.ent_goal * ent_g
+                v = agent.value(f_obs[j], f_priv[j], f_t[j], f_k[j].float() / args.K, f_tok[j], g_input(f_g[j], ch, E.N))
                 v_loss = 0.5 * ((v - f_ret[j]) ** 2).mean()
-                loss = args.vf_coef * v_loss if warm else pg - args.ent_goal * ent_g + args.vf_coef * v_loss
+                loss = loss + args.vf_coef * v_loss
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
+                for grp in opt.param_groups:  # clip per group: critic gradients must not drown the goal head's
+                    torch.nn.utils.clip_grad_norm_(grp["params"], args.max_grad_norm)
                 opt.step()
-                if args.target_kl and approx_kl > args.target_kl and not warm:
+                if args.target_kl and not warm and (approx_kl > args.target_kl or kl_g > 2 * args.target_kl):
                     kl_stop = True
                     break
             if kl_stop:
@@ -345,7 +364,8 @@ def main():
         if it1 % 10 == 0 or it1 == n_iters:
             el = time.time() - t_start
             m = dict(sps=(it1 - it0) * B / el, alpha_max=am, precision=prec(gstep), v_loss=v_loss.item(), pg_loss=pg.item(),
-                     approx_kl=approx_kl.item(), clipfrac=float(np.mean(clipfracs)), ent_goal=float(ent_g),
+                     approx_kl=approx_kl.item(), clipfrac=float(np.mean(clipfracs)) if clipfracs else 0.0, ent_goal=float(ent_g),
+                     kl_goal=float(kl_g), pg_goal=float(pg_g),
                      logstd=agent.logstd.mean().item(), gpu_peak_gb=torch.cuda.max_memory_allocated() / 2**30,
                      rss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20)
             if stats["ep"]:
