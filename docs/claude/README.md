@@ -7,6 +7,7 @@ Notes kept by and for coding agents. Layout (see repo-root `CLAUDE.md`):
 - `info/` stable facts (cluster, logging, conventions; `remote-workflow.md` = how to sync/submit/pull from local)
 - `ideas/` things to try
 - `handoffs/` state-of-the-project notes for other agents
+  - `handoffs/fashion-doors-icl-td3-2026-11-28.md`: how in-context search was made to work with TD3 in the fashion testbed (rigid-body/car locked doors: ICL design, train/test splits, exploration fixes, what failed), written for a manipulation port
 
 Run outputs (runs, checkpoints, renders, Slurm logs) live in `logs/`, which is gitignored.
 
