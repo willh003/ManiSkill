@@ -58,7 +58,7 @@ def parse():
     p.add_argument("--max_grad_norm", type=float, default=0.5)
     p.add_argument("--target_kl", type=float, default=0.1)
     p.add_argument("--reward", choices=["potential", "dense"], default="potential",
-                   help="potential: 1[success] + shaping*(gamma Phi' - Phi); dense: 1[success] + shaping*Phi'")
+                   help="potential: 1[success] + shaping*(gamma Phi' - Phi); dense: 1[success]/(1-gamma) + shaping*Phi'")
     p.add_argument("--shaping", type=float, default=1.0)
     p.add_argument("--train_noise", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--noise_ramp", type=float, nargs=2, default=[0.05, 0.3], help="alpha_max 0->1 between these fractions of training")
@@ -245,7 +245,7 @@ def main():
 
     cur_g = torch.zeros(n, dtype=torch.long, device=dev)
     t_start, t_ck = time.time(), time.time()
-    stats = dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0)
+    stats = dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0, phi=0.0, phimax=0.0, nphi=0)
     if it0 < n_iters:
         restart_training()
     for it in range(it0, n_iters):
@@ -263,7 +263,8 @@ def main():
             o = E.step(a, auto_reset_data=data["train"], alpha_max=am)
             r = o["reward"]
             if args.reward == "dense":  # potential shaping replaced by the raw potential (classic ManiSkill dense reward)
-                r = o["success"].float() + args.shaping * E.phi * (~o["done"]).float()
+                # success pays the value of staying at Phi = 1 forever, so ending the episode early is never worse
+                r = o["success"].float() / (1 - args.gamma) + args.shaping * E.phi * (~o["done"]).float()
             b_r[s], b_done[s] = r, o["done"].float()
             gstep += n
             d = o["done"]
@@ -274,6 +275,9 @@ def main():
             stats["fails"] += o["attempt_fail"].sum().item()
             stats["rep"] += o["repeat"].sum().item()
             stats["to"] += o["timeout"].sum().item()
+            stats["phi"] += E.phi.mean().item()
+            stats["phimax"] = max(stats["phimax"], E.phi.max().item())
+            stats["nphi"] += 1
         with torch.no_grad():
             next_v = agent.value(E.obs, E.priv(), E.t_frac(), E.k_frac(), E.tok,
                                  F.one_hot(torch.where(E.t == 0, cur_g, cur_g), E.N).float())
@@ -348,7 +352,9 @@ def main():
                 m.update(train_success=stats["succ"] / stats["ep"], train_mean_attempts=stats["att"] / stats["ep"])
             if stats["fails"]:
                 m.update(train_repeat_rate=stats["rep"] / stats["fails"], train_timeout_frac=stats["to"] / stats["fails"])
-            stats = dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0)
+            m.update(phi_mean=stats["phi"] / max(1, stats["nphi"]), phi_max=stats["phimax"],
+                     reward_mean=b_r.mean().item())
+            stats = dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0, phi=0.0, phimax=0.0, nphi=0)
             if it1 % args.eval_every == 0 or it1 == n_iters:
                 ev = evaluate(agent, E, data, args.eval_n, False, args.gamma)
                 for key, r in ev.items():
@@ -358,7 +364,7 @@ def main():
             run.log(gstep, m)
             msg = f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} succ {m.get('train_success', float('nan')):.3f} " \
                   f"att {m.get('train_mean_attempts', float('nan')):.2f} rep {m.get('train_repeat_rate', float('nan')):.2f} " \
-                  f"a_max {am:.2f} prec {m['precision']:.2f} kl {m['approx_kl']:.3f} gpu {m['gpu_peak_gb']:.1f}G rss {m['rss_gb']:.1f}G"
+                  f"phi {m['phi_mean']:.3f}/{m['phi_max']:.2f} a_max {am:.2f} prec {m['precision']:.2f} kl {m['approx_kl']:.3f} gpu {m['gpu_peak_gb']:.1f}G rss {m['rss_gb']:.1f}G"
             evs = " ".join(f"{k.split('/')[1]}/{k.split('/')[2]}:{v:.3f}" for k, v in m.items()
                            if k.startswith("eval/") and (k.endswith("/success") or k.endswith("first_attempt_acc")))
             print(msg + (" | " + evs if evs else ""), flush=True)
