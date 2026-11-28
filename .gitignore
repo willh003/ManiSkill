@@ -47,3 +47,6 @@ htmlcov/
 
 # local experiment outputs (runs, checkpoints, renders, slurm logs): never commit
 logs/
+
+# FashionMNIST cue data for ICL search (copied by hand to clusters)
+data/fmnist/
