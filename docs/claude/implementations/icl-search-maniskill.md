@@ -1,0 +1,67 @@
+# ICL search on ManiSkill tasks (RollBall, PickClutterYCB, PushT)
+
+Port of the fashion "locked doors" in-context search recipe (`docs/claude/handoffs/fashion-doors-icl-td3-2026-11-28.md`).
+Plan: `~/.claude/plans/please-read-docs-claude-handoffs-fashion-polished-mitten.md` (2026-11-28).
+
+## Problem
+- N = 5 discrete candidate targets per task, one hidden true target per episode.
+- An FMNIST cue image (classes T-shirt / Pullover / Dress / Coat / Shirt, mapped to targets by a fixed permutation) gives
+  a posterior over the target.
+- The cue is corrupted per episode: `x~ = (1-a) x + a eps`, `a ~ U(0, a_max)`. `a_max` ramps 0 → 1 during training.
+- Split:
+  - train = 5k fixed FMNIST-train images (`randperm` seed 0);
+  - test = all 5k matching FMNIST-test images.
+  - Eval conditions: clean / noisy (`a ~ U(0,1)`) / a ∈ {0, .25, .5, .75, .9}, on both test and train. Fixed generator
+    seed 1234.
+- K = 5 attempts. A failed attempt (wrong target, miss, or timeout at T_att) restores the exact start state (same cue).
+  The agent then sees a token `[reached one-hot (N) | timeout flag | feedback]`.
+  - Feedback `sparse`: nothing extra.
+  - Feedback `unitvec`: unit xy vector from the reached candidate to the true one.
+
+## Envs (`mani_skill/envs/tasks/tabletop/`)
+- **`search_common.py`, `SearchMixin`:** the shared interface.
+  - Reset options: `target`, `start` (the start-param vector), `start_mask`.
+  - Methods: `attempt_outcome`, `target_xy`, `privileged_obs`, `potential`, `set_precision`.
+  - Restoring the start gives a sim state identical to the episode start, checked: max state diff 0.
+- **`RollBallSearch-v1`:**
+  - 5 discs at y = −0.8, x = linspace(−0.45, 0.25).
+  - Hit = ball within `hit_radius` of the nearest disc. Precision curriculum: 0.12 → 0.08.
+  - Miss = ball stopped after moving, or past the row, or off the table.
+  - obs 38, act 8, T_att 80.
+- **`PickClutterYCBSearch-v1`:**
+  - Objects: rubiks cube, foam brick, banana, tennis ball, lemon. Random layout per episode.
+  - Hit = target grasped and lifted ≥ 0.10, or another object lifted ≥ 0.05.
+  - obs 70, act 8, T_att 75.
+- **`PushTSearch-v1`:**
+  - 5 goal T poses on a ring (r = 0.09) around the T spawn-box centre, yaws 72° apart.
+  - Hit = PushT intersection with a candidate ≥ `match_thresh`. Precision curriculum: 0.75 → 0.90.
+  - obs 28, act 7, T_att 120.
+- Policy state obs never contain the true target. `privileged_obs` (target one-hot plus target pose) is for critics and
+  privileged experts only.
+
+## Code (`examples/baselines/icl/`)
+- **`fmnist_cue.py`:** cue data, noise, eval sets, DrQ `CueEncoder`. Data lives in `data/fmnist/`, which is gitignored;
+  copy it to clusters by hand.
+- **`attempt_env.py`, `MultiAttemptEnv`:**
+  - Episode / attempt logic, tokens, feedback, reward.
+  - Reward: `1[success]` plus potential shaping; `ppo_icl --reward dense` changes this.
+  - Selftest: `python attempt_env.py <task> <fb>`.
+- **`models.py`:** `TFEnc` (as fashion `doors.TFEnc`), `PPOAgent`.
+  - Arch `goal` (default) is hierarchical. A categorical goal head picks g at each attempt start, from the cue (markov) or
+    from cue + TFEnc(tokens) + k/K (icl). A Gaussian motor MLP acts on [state, onehot(g), t/T_att].
+  - Arch `flat`: one MLP on [state, t, cue features (+ history)].
+  - Critic: asymmetric (privileged obs, k, tokens, g).
+- **`ppo_icl.py`:** PPO for `--agent privileged|markov|icl`.
+  - `--init_motor <privileged ckpt>` copies the motor; `--freeze_motor`; `--critic_warmup_iters`.
+  - Resumes from `checkpoints/last.pt`, saved every 15 min.
+  - Logs `gpu_peak_gb` and `rss_gb`.
+- **`td3_icl.py`:** the fashion TD3 recipe. Slot-table replay on the GPU, OU noise, success-only reward, DrQ-style
+  detached actor features.
+- **`oracle.py`:** classifier (clean- and noisy-trained) + elimination (+ unit-vector consistency), driven by the
+  privileged motor.
+- **`plot_icl.py`:** success within k, seed means; rows = tasks, columns = conditions.
+
+## Reward notes
+- Pure potential shaping (`1[success] + γΦ' − Φ`) did not learn RollBall privileged in 4M steps: no successes, φ ≈ 0.02.
+- `--reward dense` (`1[success]/(1−γ) + Φ'`, the classic ManiSkill dense reward, with the success bonus sized so that
+  ending early never loses reward) starts learning within about 1.5M steps.
