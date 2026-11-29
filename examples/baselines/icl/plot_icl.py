@@ -50,7 +50,7 @@ def load(task):
     runs = defaultdict(list)
     for f in glob.glob(str(LOG_ROOT / "runs" / f"icl-{task}-*" / "results.json")):
         r = json.load(open(f))
-        if r.get("agent") == "privileged":
+        if "agent" not in r or "results" not in r or r.get("agent") == "privileged":  # skip older icl-* experiments
             continue
         res = r["results"]
         if r["agent"] == "oracle":  # best of the clean- / noisy-trained classifiers, per condition
@@ -81,7 +81,7 @@ def main():
                     continue
                 x = np.arange(1, w.shape[1] + 1)
                 m = w.mean(0)
-                ax.plot(x, m, "-o", color=col, ms=3, label=f"{lab} (n={len(w)})" if (i, j) == (0, 0) else None,
+                ax.plot(x, m, marker="o", color=col, ms=3, label=f"{lab} (n={len(w)})" if (i, j) == (0, 0) else None,
                         ls="--" if k.startswith("oracle") else "-")
                 if len(w) > 1:
                     ax.fill_between(x, w.min(0), w.max(0), color=col, alpha=0.12, lw=0)
@@ -95,7 +95,7 @@ def main():
             if i == len(a.tasks) - 1:
                 ax.set_xlabel("attempts k")
     fig.legend(loc="lower center", ncol=4, fontsize=8, frameon=False)
-    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    fig.tight_layout(rect=(0, 0.1 / len(a.tasks) + 0.03, 1, 1))
     fig.savefig(a.out, dpi=150)
     json.dump(summary, open(a.out.replace(".png", ".json"), "w"), indent=1)
     print(a.out)
