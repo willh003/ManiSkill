@@ -1,0 +1,88 @@
+"""RollBallDyn (hidden rolling deceleration): ICL vs Markov, trained on a wide vs narrow range of u.
+
+Reads logs/runs/dyn-rollball-{icl,markov}-{wide,narrow}-s*/results.json and the u-aware reference
+dyn-rollball-privileged-{wide,narrow}-s0 (K=1, true u given; drawn as a dashed horizontal line).
+Row 1: success within k attempts per u region (narrow |u|<=.25, wide |u|<=.7, val .7-.8, test .8-1).
+Row 2: final ball-goal distance of attempt k (attempts that happened; lower is better).
+Seed means, min-max band. Colors: ICL blue (wide dark, narrow light), Markov grey (wide light, narrow dark), u-aware pink.
+Usage: python plot_dyn.py [--out logs/plots/dyn_rollball.png]
+"""
+import argparse
+import glob
+import json
+import os
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+
+from ppo_dyn import LOG_ROOT  # noqa: E402
+
+REG = ["narrow", "wide", "val", "test"]
+TITLE = {"narrow": "|u| ≤ 0.25", "wide": "|u| ≤ 0.7 (train)", "val": "val: 0.7 < |u| ≤ 0.8", "test": "test: 0.8 < |u| ≤ 1"}
+STYLE = {
+    "icl-wide": ("#124690", "-", "ICL, trained on wide u"),
+    "icl-narrow": ("#7fa3d9", "-", "ICL, trained on narrow u"),
+    "markov-wide": ("#a6a6a6", "-", "Markov, trained on wide u"),
+    "markov-narrow": ("#4d4d4d", "-", "Markov, trained on narrow u"),
+    "privileged-wide": ("#E97BA4", "--", "u-aware (true u given), trained on wide u"),
+    "privileged-narrow": ("#f2b5cc", "--", "u-aware (true u given), trained on narrow u"),
+}
+
+
+def load():
+    runs = {}
+    for k in STYLE:
+        fs = sorted(glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{k}-s*" / "results.json")))
+        if fs:
+            runs[k] = [json.load(open(f))["results"] for f in fs]
+    return runs
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--out", default=str(LOG_ROOT / "plots" / "dyn_rollball.png"))
+    a = p.parse_args()
+    os.makedirs(os.path.dirname(a.out), exist_ok=True)
+    runs = load()
+    fig, axs = plt.subplots(2, len(REG), figsize=(3.4 * len(REG), 6.2), squeeze=False)
+    summary = {}
+    for j, reg in enumerate(REG):
+        for k, (col, ls, lab) in STYLE.items():
+            rs = [r[reg] for r in runs.get(k, []) if reg in r]
+            if not rs:
+                continue
+            w = np.array([r["success_within"] for r in rs])
+            dk = np.array([r["dist_by_attempt"] for r in rs], dtype=float)
+            lab_ = f"{lab} (n={len(rs)})" if j == 0 else None
+            if k.startswith("privileged"):  # K = 1 reference
+                axs[0, j].axhline(w[:, 0].mean(), color=col, ls=ls, label=lab_)
+                summary[f"{reg}/{k}"] = dict(n=len(rs), first=float(w[:, 0].mean()))
+                continue
+            x = np.arange(1, w.shape[1] + 1)
+            m = w.mean(0)
+            axs[0, j].plot(x, m, marker="o", ms=3, color=col, ls=ls, label=lab_)
+            if len(w) > 1:
+                axs[0, j].fill_between(x, w.min(0), w.max(0), color=col, alpha=0.12, lw=0)
+            axs[1, j].plot(x, np.nanmean(dk, 0), marker="o", ms=3, color=col, ls=ls)
+            summary[f"{reg}/{k}"] = dict(n=len(rs), first=float(m[0]), within_K=float(m[-1]),
+                                         dist_by_attempt=[float(v) for v in np.nanmean(dk, 0)])
+        axs[0, j].set_title(TITLE[reg])
+        axs[0, j].set_ylim(0, 1.02)
+        axs[1, j].set_xlabel("attempt k")
+        axs[1, j].set_ylim(bottom=0)
+        for i in range(2):
+            axs[i, j].grid(alpha=0.3)
+    axs[0, 0].set_ylabel("success within k attempts")
+    axs[1, 0].set_ylabel("final ball-goal distance (m)\nof attempt k")
+    fig.legend(loc="lower center", ncol=3, fontsize=8, frameon=False)
+    fig.tight_layout(rect=(0, 0.09, 1, 1))
+    fig.savefig(a.out, dpi=150)
+    json.dump(summary, open(a.out.replace(".png", ".json"), "w"), indent=1)
+    print(a.out)
+
+
+if __name__ == "__main__":
+    main()
