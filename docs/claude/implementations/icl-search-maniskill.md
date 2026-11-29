@@ -65,3 +65,30 @@ Plan: `~/.claude/plans/please-read-docs-claude-handoffs-fashion-polished-mitten.
 - Pure potential shaping (`1[success] + γΦ' − Φ`) did not learn RollBall privileged in 4M steps: no successes, φ ≈ 0.02.
 - `--reward dense` (`1[success]/(1−γ) + Φ'`, the classic ManiSkill dense reward, with the success bonus sized so that
   ending early never loses reward) starts learning within about 1.5M steps.
+
+## Goal-head training fixes (needed before ICL learned anything)
+- **Choice-free critic baseline.** `g_input()` zeroes g at the choice step. If V(s, g_chosen) is the baseline, the
+  advantage of the choice is about 0 and the goal head never learns.
+- **Separate goal PPO loss.** Advantages are normalized over the choice rows only. There are separate optimizer param
+  groups (critic / goal+feat / motor) and a per-group grad clip, because the few choice rows were swamped by motor rows.
+- `--gae_lambda 0.95`.
+- **Eval uses argmax goal + sampled motor.** A deterministic motor after an exact restore repeats exactly the same miss.
+  TD3 stays deterministic.
+
+## Baselines
+- `markov`: the goal head sees the noisy cue only (trained with the α ramp).
+- `markovclean` (`--no-train_noise`): trained on clean cues only. This is the "naive expert" that memorizes the train
+  images, giving the train→test drop.
+- Oracle: reports the better of its clean-trained and noisy-trained classifiers per condition (`plot_icl.py`).
+
+## Tillicum notes
+- No renderer: `MANISKILL_RENDER_BACKEND=none`. PushT's table builder skips parts without a RenderBodyComponent.
+- Copy YCB assets to `~/.maniskill` and FMNIST to `data/fmnist/` by hand. Expert checkpoints live in `$ROOT/logs/runs`.
+- Memory: about 0.3–0.7 GB torch GPU and 3.5–5 GB RSS per run at 1024 envs. There were no OOMs with
+  `--mem=32G` on 18 GB MIG slices.
+- Videos are local only (`video_icl.py`).
+
+## TD3 (RollBall)
+- Success-only reward: exactly 0 success at 100k steps (flat Q), as the fashion handoff warned.
+- Potential-shaped: the motor is learned from scratch and weak. Markov gets 0.24 at k=1; ICL sparse goes 0.13→0.39
+  within 5. ICL does rise with k, but the motor is the bottleneck. PPO with a warm-started motor is the main result.
