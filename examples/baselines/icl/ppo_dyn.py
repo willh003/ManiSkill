@@ -226,7 +226,10 @@ def main():
                 part.append(k)
         agent.load_state_dict(own)
         print(f"init_from: copied {len(cp)}, partial {part}, skipped {[k for k in sd['agent'] if k not in cp + part]}")
-    opt = torch.optim.Adam(agent.parameters(), lr=args.lr, eps=1e-5)
+    critic_p = list(agent.critic.parameters())
+    actor_p = [p_ for n_, p_ in agent.named_parameters() if not n_.startswith("critic.")]
+    # separate groups so the gradient norm is clipped per group: critic gradients must not shrink the actor's
+    opt = torch.optim.Adam([dict(params=critic_p), dict(params=actor_p)], lr=args.lr, eps=1e-5)
 
     T, n = args.num_steps, args.num_envs
     n_iters = args.total_timesteps // (T * n)
@@ -275,8 +278,12 @@ def main():
             b_a[s], b_logp[s] = a, logp
             k_before = E.k.clone()
             o = E.step(a, train_region=args.train_region)
-            # dense: success pays the value of staying at Phi = 1 forever (ending early is never worse) + raw potential
-            r = o["success"].float() / (1 - args.gamma) + args.shaping * E.phi * (~o["done"]).float()
+            # dense reward: raw potential each step; an episode that ends is absorbing: success pays the value of Phi = 1
+            # forever, an unsuccessful end pays Phi_end forever (so ending - e.g. striking and missing - is never worse
+            # than hovering, and a stop closer to the goal is better). Failed non-final attempts get no bonus.
+            fail_end = o["done"] & ~o["success"]
+            r = (o["success"].float() + args.shaping * o["phi_end"] * fail_end.float()) / (1 - args.gamma) \
+                + args.shaping * E.phi * (~o["done"]).float()
             b_r[s], b_done[s] = r, o["done"].float()
             gstep += n
             d = o["done"]
@@ -333,7 +340,8 @@ def main():
                 loss = loss + args.vf_coef * v_loss
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
+                for grp in opt.param_groups:
+                    torch.nn.utils.clip_grad_norm_(grp["params"], args.max_grad_norm)
                 opt.step()
                 if args.target_kl and not warm and approx_kl > args.target_kl:
                     kl_stop = True
@@ -345,7 +353,7 @@ def main():
             el = time.time() - t_start
             m = dict(sps=(it1 - it0) * B / el, precision=prec(gstep), v_loss=v_loss.item(), pg_loss=pg.item(),
                      approx_kl=approx_kl.item(), clipfrac=float(np.mean(clipfracs)) if clipfracs else 0.0,
-                     aux_mse=float(aux), logstd=agent.logstd.mean().item(),
+                     aux_mse=aux.item(), logstd=agent.logstd.mean().item(),
                      gpu_peak_gb=torch.cuda.max_memory_allocated() / 2**30,
                      rss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, reward_mean=b_r.mean().item())
             if stats["ep"]:

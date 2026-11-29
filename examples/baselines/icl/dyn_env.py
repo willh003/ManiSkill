@@ -102,6 +102,7 @@ class MultiAttemptDynEnv:
         r_shape = -self.phi.clone()
         reward = success.float()
         self.phi = e.potential(info)
+        phi_end = self.phi.clone()  # potential at the end of this step, before any restore / new episode
         ridx = restore.nonzero().squeeze(1)
         self.t[ridx] = 0
         if train_region is not None:
@@ -124,7 +125,7 @@ class MultiAttemptDynEnv:
         r_shape += self.gamma * phi_next
         reward = reward + self.shaping * r_shape * (self.active | done).float()
         return dict(reward=reward, success=success, attempt_fail=fail, timeout=fail & timeout, off=fail & info["off_table"],
-                    ended=ended, dist=dist, done=done, k_before=k_before, release=fb[:, 2])
+                    ended=ended, dist=dist, done=done, k_before=k_before, release=fb[:, 2], phi_end=phi_end)
 
     # ------------------------------------------------------------------ observations
     def priv(self):
