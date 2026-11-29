@@ -5,6 +5,8 @@ through the fixed permutation CLASS_TO_TARGET (so there is no spatial shortcut f
 
 Split (generalization to unseen cue instances is what is measured):
   train: fixed subset of FMNIST train with those labels (randperm seed 0, first N_TRAIN)
+  val:   the next N_VAL images of that same permutation (FMNIST train, disjoint from 'train'); used for all in-training
+         evaluation, checkpoint choice and tuning
   test:  all official FMNIST test images with those labels (1000 per class)
 Noise: x~ = (1 - a) x + a eps, eps ~ U(0,1) per pixel, a drawn once per episode.
 
@@ -23,6 +25,7 @@ CLASSES = [0, 2, 3, 4, 6]  # T-shirt, Pullover, Dress, Coat, Shirt
 N_TARGETS = len(CLASSES)
 CLASS_TO_TARGET = [3, 0, 4, 1, 2]  # CLASSES[i] -> target CLASS_TO_TARGET[i]
 N_TRAIN = 5000
+N_VAL = 2000
 SWEEP = [0.0, 0.25, 0.5, 0.75, 0.9]
 EVAL_SEED = 1234
 
@@ -33,7 +36,8 @@ def _read(fn, off):
 
 
 def load_cues(device):
-    """dict split -> (x uint8 (n,1,28,28), target long (n,)); splits 'train' (subset) and 'test'."""
+    """dict split -> (x uint8 (n,1,28,28), target long (n,)); splits 'train' (subset), 'val' (disjoint subset of FMNIST
+    train) and 'test' (FMNIST test: never used during training or model selection)."""
     lut = torch.full((10,), -1, dtype=torch.long)
     for c, t in zip(CLASSES, CLASS_TO_TARGET):
         lut[c] = t
@@ -44,10 +48,12 @@ def load_cues(device):
         keep = y >= 0
         if split == "train":
             perm = torch.randperm(len(y), generator=torch.Generator().manual_seed(0))
-            perm = perm[keep[perm]][:N_TRAIN]
+            perm = perm[keep[perm]]
+            for name, sl in (("train", slice(0, N_TRAIN)), ("val", slice(N_TRAIN, N_TRAIN + N_VAL))):
+                out[name] = (x[perm[sl]].to(device), y[perm[sl]].to(device))
         else:
             perm = keep.nonzero().squeeze(1)
-        out[split] = (x[perm].to(device), y[perm].to(device))
+            out["test"] = (x[perm].to(device), y[perm].to(device))
     return out
 
 

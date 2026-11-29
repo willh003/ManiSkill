@@ -10,7 +10,14 @@ PPO actor (arch 'goal', default): a hierarchical policy.
   motor      pi_m(a | state, onehot(g), t/T_att)        Gaussian, the ManiSkill PPO 3x256 tanh MLP
   log pi(step) = log pi_m(a | ...) + 1[t == 0] * log pi_g(g | ...)
   The motor of a privileged expert (g = true target) is copied into the markov / icl agents (warm start).
-PPO actor (arch 'flat'): one Gaussian MLP on [state, t/T_att, cue_feat (, TFEnc, k/K)].
+PPO actor (arch 'flat', end-to-end): ONE network, all parameters trained by PPO, no discrete goal variable.
+  feat   = [CueEncoder(cue) (, TFEnc(tokens), k/K)]                       (markov: cue only; icl: cue + history)
+  belief = softmax(belief_head(feat))  in the N-simplex; trained by RL through the policy, plus optionally an auxiliary
+           cross-entropy to the true target on TRAINING episodes (ppo_icl --aux_belief)
+  policy = Gaussian MLP on [state, belief, t/T_att, feat]
+  privileged (flat): belief slot = onehot(true target), no feat. The leading [state, N, t] input columns match the goal
+  arch motor, so a privileged motor (no cue ever seen) or a Markov flat policy can warm start the first layer
+  (ppo_icl --init_from copies matching tensors; new input columns start at zero, so behaviour is unchanged at init).
 Critic (asymmetric, all agents): MLP on [state, privileged obs (true target), t/T_att, k/K, tokens (flattened), onehot(g)].
 """
 import numpy as np
@@ -80,9 +87,10 @@ class PPOAgent(nn.Module):
                 self.feat = HistFeat(agent, td, K)
                 self.goal_head = mlp(self.feat.out, N, n=2, out_std=0.01)
         else:
-            assert agent != "privileged" or True
             self.feat = HistFeat(agent, td, K) if agent != "privileged" else None
-            fin = obs_dim + 1 + (self.feat.out if self.feat is not None else N)
+            if self.feat is not None:
+                self.belief_head = mlp(self.feat.out, N, n=2, out_std=0.01)
+            fin = obs_dim + N + 1 + (self.feat.out if self.feat is not None else 0)
             self.motor = mlp(fin, act_dim, out_std=0.01 * np.sqrt(2))
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
         self.critic = mlp(obs_dim + priv_dim + 2 + K * td + N, 1, out_std=1.0)
@@ -92,11 +100,18 @@ class PPOAgent(nn.Module):
         return Categorical(logits=self.goal_head(self.feat(cue, tok, k)))
 
     # ---- motor
-    def motor_mean(self, obs, tfrac, g_onehot=None, cue=None, tok=None, k=None, target_onehot=None):
+    def motor_mean(self, obs, tfrac, g_onehot=None, cue=None, tok=None, k=None, target_onehot=None, return_belief=False):
         if self.arch == "goal":
             return self.motor(torch.cat([obs, g_onehot, tfrac[:, None]], -1))
-        z = self.feat(cue, tok, k) if self.feat is not None else target_onehot
-        return self.motor(torch.cat([obs, tfrac[:, None], z], -1))
+        if self.feat is None:  # privileged flat
+            return self.motor(torch.cat([obs, target_onehot, tfrac[:, None]], -1))
+        f = self.feat(cue, tok, k)
+        bl = self.belief_head(f)
+        mean = self.motor(torch.cat([obs, bl.softmax(-1), tfrac[:, None], f], -1))
+        return (mean, bl) if return_belief else mean
+
+    def belief_logits(self, cue, tok, k):
+        return self.belief_head(self.feat(cue, tok, k))
 
     def value(self, obs, priv, tfrac, kfrac, tok, g_onehot):
         return self.critic(torch.cat([obs, priv, tfrac[:, None], kfrac[:, None], tok.flatten(1), g_onehot], -1)).squeeze(-1)

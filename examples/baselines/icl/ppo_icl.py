@@ -66,8 +66,15 @@ def parse():
     p.add_argument("--init_motor", default=None, help="checkpoint of a privileged run: copy its motor + logstd")
     p.add_argument("--critic_warmup_iters", type=int, default=0, help="value-only updates first")
     p.add_argument("--freeze_motor", action="store_true", help="never update the motor (goal arch: RL only for the goal head)")
+    p.add_argument("--init_from", default=None,
+                   help="warm start from any earlier run's checkpoint (must itself be trained on train cues only): copies "
+                        "tensors with matching names/shapes; for the first layer of motor / belief_head, the leading input "
+                        "columns are copied and new columns start at zero (same behaviour at init)")
+    p.add_argument("--aux_belief", type=float, default=0.0,
+                   help="flat arch: weight of the auxiliary cross-entropy belief_head(feat) -> true target (train cues)")
     p.add_argument("--eval_every", type=int, default=50, help="iterations")
     p.add_argument("--eval_n", type=int, default=1024)
+    p.add_argument("--eval_splits", nargs="+", default=["val"], help="periodic eval splits (test is only used at the end)")
     p.add_argument("--final_eval_n", type=int, default=2048)
     p.add_argument("--ckpt_minutes", type=float, default=15)
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
@@ -132,6 +139,9 @@ def rollout_eval(agent, E, cue, target, gamma, motor_sample=False):
     ret = torch.zeros(E.n, device=E.dev)
     n_fail, n_rep, n_to = (torch.zeros(E.n, device=E.dev) for _ in range(3))
     first_g = torch.full((E.n,), -1, dtype=torch.long, device=E.dev)
+    flat_belief = agent.arch == "flat" and hasattr(agent, "belief_head")
+    if flat_belief:  # belief argmax before the first attempt
+        first_g = agent.belief_logits(E.cue, E.tok, E.k).argmax(-1)
     for _ in range(E.K * E.T_att + 1):
         live = E.active.clone()
         a, _, _, _ = act(agent, E, cur_g, deterministic=True, motor_sample=motor_sample)
@@ -149,7 +159,7 @@ def rollout_eval(agent, E, cue, target, gamma, motor_sample=False):
             break
     sl = slice(0, m)
     return dict(attempt_of=attempt_of[sl], ret=ret[sl], n_fail=n_fail[sl], n_rep=n_rep[sl], n_to=n_to[sl],
-                goal_acc=(first_g[sl] == target).float() if agent.arch == "goal" else torch.zeros(m, device=E.dev))
+                goal_acc=(first_g[sl] == target).float() if (agent.arch == "goal" or flat_belief) else torch.zeros(m, device=E.dev))
 
 
 def summarize(r, K):
@@ -164,13 +174,13 @@ def summarize(r, K):
 
 
 @torch.no_grad()
-def evaluate(agent, E, data, n, full, gamma, motor_sample=None):
+def evaluate(agent, E, data, n, full, gamma, motor_sample=None, splits=("test", "train")):
     if motor_sample is None:
         motor_sample = hasattr(agent, "logstd") or hasattr(getattr(agent, "m", None), "logstd")
     agent.eval()
     E.set_precision(1.0)
     res = {}
-    for key, x, y in eval_sets(data, n, full=full):
+    for key, x, y in eval_sets(data, n, full=full, splits=splits):
         parts = []
         for i in range(0, len(y), E.n):
             parts.append(rollout_eval(agent, E, x[i:i + E.n], y[i:i + E.n], gamma, motor_sample))
@@ -204,6 +214,29 @@ def main():
                 n_cp += 1
         agent.load_state_dict(own)
         print(f"init_motor: copied {n_cp} tensors from {args.init_motor}")
+    if args.init_from:
+        sd = torch.load(args.init_from, map_location=dev)
+        src_args = sd.get("args", {})
+        print(f"init_from {args.init_from}: source agent={src_args.get('agent')} arch={src_args.get('arch')} "
+              f"train_noise={src_args.get('train_noise')}")
+        own = agent.state_dict()
+        cp, part = [], []
+        for k, v in sd["agent"].items():
+            if k not in own:
+                continue
+            if own[k].shape == v.shape:
+                own[k] = v.clone()
+                cp.append(k)
+            elif k in ("motor.0.weight", "belief_head.0.weight") and v.dim() == 2 and v.shape[0] == own[k].shape[0] \
+                    and v.shape[1] < own[k].shape[1]:
+                w = torch.zeros_like(own[k])
+                w[:, : v.shape[1]] = v
+                own[k] = w
+                part.append(k)
+        agent.load_state_dict(own)
+        skipped = [k for k in sd["agent"] if k not in cp and k not in part]
+        print(f"init_from: copied {len(cp)} tensors, {len(part)} with zero-padded new input columns {part}; "
+              f"skipped {skipped}")
     motor_params = list(agent.motor.parameters()) + [agent.logstd]
     critic_params = list(agent.critic.parameters())
     other = [p for n_, p in agent.named_parameters() if not (n_.startswith("motor.") or n_ == "logstd" or n_.startswith("critic."))]
@@ -315,6 +348,8 @@ def main():
             ac = f_adv[f_ch]
             adv_g = (f_adv - ac.mean()) / (ac.std() + 1e-8)
         warm = it < args.critic_warmup_iters
+        use_belief = agent.arch == "flat" and hasattr(agent, "belief_head")
+        aux_ce = bel_acc = torch.zeros((), device=dev)
         clipfracs, kl_stop = [], False
         approx_kl = kl_g = pg = pg_g = torch.zeros((), device=dev)
         ent_g = torch.zeros((), device=dev)
@@ -329,7 +364,13 @@ def main():
                         mean = agent.motor_mean(f_obs[j], f_t[j], F.one_hot(f_g[j], E.N).float())
                     else:
                         mean = agent.motor_mean(f_obs[j], f_t[j], cue=f_cue[j].float(), tok=f_tok[j], k=f_k[j],
-                                                target_onehot=F.one_hot(f_tgt[j], E.N).float())
+                                                target_onehot=F.one_hot(f_tgt[j], E.N).float(), return_belief=use_belief)
+                        if use_belief:
+                            mean, bl = mean
+                            aux_ce = F.cross_entropy(bl, f_tgt[j])
+                            with torch.no_grad():
+                                bel_acc = (bl.argmax(-1) == f_tgt[j]).float().mean()
+                            loss = loss + args.aux_belief * aux_ce
                     logratio = agent.motor_dist(mean).log_prob(f_a[j]).sum(1) - f_lp[j]
                     ratio = logratio.exp()
                     with torch.no_grad():
@@ -368,7 +409,7 @@ def main():
             el = time.time() - t_start
             m = dict(sps=(it1 - it0) * B / el, alpha_max=am, precision=prec(gstep), v_loss=v_loss.item(), pg_loss=pg.item(),
                      approx_kl=approx_kl.item(), clipfrac=float(np.mean(clipfracs)) if clipfracs else 0.0, ent_goal=float(ent_g),
-                     kl_goal=float(kl_g), pg_goal=float(pg_g),
+                     kl_goal=float(kl_g), pg_goal=float(pg_g), aux_ce=float(aux_ce), belief_acc=float(bel_acc),
                      logstd=agent.logstd.mean().item(), gpu_peak_gb=torch.cuda.max_memory_allocated() / 2**30,
                      rss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20)
             if stats["ep"]:
@@ -379,7 +420,7 @@ def main():
                      reward_mean=b_r.mean().item())
             stats = dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0, phi=0.0, phimax=0.0, nphi=0)
             if it1 % args.eval_every == 0 or it1 == n_iters:
-                ev = evaluate(agent, E, data, args.eval_n, False, args.gamma)
+                ev = evaluate(agent, E, data, args.eval_n, False, args.gamma, splits=args.eval_splits)
                 for key, r in ev.items():
                     for mk in ("first_attempt_acc", "success", "mean_attempts", "repeat_rate", "timeout_rate", "first_goal_acc"):
                         m[f"eval/{key}/{mk}"] = r[mk]
@@ -387,7 +428,7 @@ def main():
             run.log(gstep, m)
             msg = f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} succ {m.get('train_success', float('nan')):.3f} " \
                   f"att {m.get('train_mean_attempts', float('nan')):.2f} rep {m.get('train_repeat_rate', float('nan')):.2f} " \
-                  f"phi {m['phi_mean']:.3f}/{m['phi_max']:.2f} a_max {am:.2f} prec {m['precision']:.2f} kl {m['approx_kl']:.3f} gpu {m['gpu_peak_gb']:.1f}G rss {m['rss_gb']:.1f}G"
+                  f"bel {m['belief_acc']:.2f} phi {m['phi_mean']:.3f}/{m['phi_max']:.2f} a_max {am:.2f} prec {m['precision']:.2f} kl {m['approx_kl']:.3f} gpu {m['gpu_peak_gb']:.1f}G rss {m['rss_gb']:.1f}G"
             evs = " ".join(f"{k.split('/')[1]}/{k.split('/')[2]}:{v:.3f}" for k, v in m.items()
                            if k.startswith("eval/") and (k.endswith("/success") or k.endswith("first_attempt_acc")))
             print(msg + (" | " + evs if evs else ""), flush=True)
@@ -397,10 +438,10 @@ def main():
     if it0 < n_iters:
         save("last.pt", n_iters)
         save("final.pt", n_iters)
-    res = evaluate(agent, E, data, args.final_eval_n, True, args.gamma)
+    res = evaluate(agent, E, data, args.final_eval_n, True, args.gamma, splits=("train", "val", "test"))
     run.save_json("results.json", dict(name=args.name, task=args.task, agent=args.agent, arch=args.arch, feedback=args.feedback,
                                         K=args.K, T_att=args.T_att, seed=args.seed, steps=gstep, results=res))
-    for key in ("test/clean", "test/noisy", "train/clean", "train/noisy"):
+    for key in ("test/clean", "test/noisy", "val/clean", "val/noisy", "train/clean", "train/noisy"):
         r = res[key]
         print(f"[final] {key}: within {[round(x, 3) for x in r['success_within']]} att {r['mean_attempts']:.2f} "
               f"rep {r['repeat_rate']:.2f} to {r['timeout_rate']:.2f} goal_acc {r['first_goal_acc']:.3f}", flush=True)
