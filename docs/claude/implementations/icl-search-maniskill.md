@@ -92,3 +92,19 @@ Plan: `~/.claude/plans/please-read-docs-claude-handoffs-fashion-polished-mitten.
 - Success-only reward: exactly 0 success at 100k steps (flat Q), as the fashion handoff warned.
 - Potential-shaped: the motor is learned from scratch and weak. Markov gets 0.24 at k=1; ICL sparse goes 0.13→0.39
   within 5. ICL does rise with k, but the motor is the bottleneck. PPO with a warm-started motor is the main result.
+
+## End-to-end flat architecture (`--arch flat`, 2026-11-28)
+One network with no frozen parts and no separate motor.
+- **Forward pass.**
+  - feat = [CueEncoder(cue) (+ TFEnc(tokens), k/K for ICL)];
+  - belief = softmax(belief_head(feat)) ∈ Δ^N;
+  - action mean = motor MLP(obs, belief, t/T_att, feat).
+- **Training flags.**
+  - `--aux_belief w`: adds w·CE(belief_logits, true target) on train episodes, and logs `aux_ce` and `belief_acc`.
+  - `--init_from ckpt`: copies tensors whose shapes match. For `motor.0.weight` and `belief_head.0.weight` it copies the leading input columns and zero-pads the new ones, so a Markov → ICL or privileged → flat warm start keeps the same behaviour at init.
+- **Cue splits.** `fmnist_cue.load_cues` returns train (5k), val (2k, disjoint, from FMNIST-train) and test (FMNIST-test).
+- **Evaluation.**
+  - `--eval_splits` (default `val`) controls the periodic eval. The final eval always reports train, val and test.
+  - For flat agents, `goal_acc` is the belief argmax before attempt 1.
+- **Recipe.** privileged goal policy → Markov flat (20M steps, lr 3e-4) → ICL flat (30M steps, lr 1e-4).
+- **Results.** See `experiments/2026-11-29-icl-e2e-rollball.md`. Plot with `plot_e2e.py`.
