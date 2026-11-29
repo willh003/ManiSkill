@@ -50,7 +50,8 @@ def load(task):
     runs = defaultdict(list)
     for f in glob.glob(str(LOG_ROOT / "runs" / f"icl-{task}-*" / "results.json")):
         r = json.load(open(f))
-        if "agent" not in r or "results" not in r or r.get("agent") == "privileged":  # skip older icl-* experiments
+        if "agent" not in r or "results" not in r or r.get("agent") == "privileged" or r.get("arch") == "flat":
+            # skip older icl-* experiments and the end-to-end runs (plot_e2e.py)
             continue
         res = r["results"]
         if r["agent"] == "oracle":  # best of the clean- / noisy-trained classifiers, per condition
