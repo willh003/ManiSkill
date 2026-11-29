@@ -11,6 +11,7 @@ import argparse
 import glob
 import json
 import os
+from pathlib import Path
 
 import matplotlib
 
@@ -35,7 +36,9 @@ STYLE = {
 def load():
     runs = {}
     for k in STYLE:
-        fs = sorted(glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{k}-s*" / "results.json")))
+        # exact seed dirs only (skips superseded *-v0 runs from before the release-detection fix)
+        fs = sorted(f for f in glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{k}-s*" / "results.json"))
+                    if Path(f).parent.name.rsplit("-s", 1)[1].isdigit())
         if fs:
             runs[k] = [json.load(open(f))["results"] for f in fs]
     return runs

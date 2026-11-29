@@ -1,0 +1,73 @@
+# ICL on RollBall with hidden rolling deceleration (RollBallDyn-v1), 2026-11-29
+
+The question is whether ICL generalization can come from the task itself, here a hidden physical parameter, instead of a separate cue-classification problem (the earlier FMNIST cue study).
+
+## Setup
+- **Environment.** `RollBallDyn-v1` (`mani_skill/envs/tasks/tabletop/roll_ball_dyn.py`).
+  - The robot pushes a ball toward an observed goal disc (radius 0.12).
+  - Once released, the ball slows at a hidden constant rate, `decel = 0.5·2^u` m/s².
+  - Success means the ball comes to rest inside the disc.
+  - Release is detected at a tcp-to-ball gap greater than 7 cm. A re-touch after release counts as a miss.
+- **u regions.**
+
+  | region | \|u\| range | use |
+  |---|---|---|
+  | narrow | ≤ 0.25 | train arm "narrow" |
+  | wide | ≤ 0.7 | train arm "wide" |
+  | val | (0.7, 0.8] | model selection |
+  | test | (0.8, 1.0] | final eval only |
+
+  - Each region uses fixed eval seeds.
+  - Each arm trains on its own region only, including every warm start, so val and test values of u are never seen in training.
+- **Episodes.**
+  - K=5 attempts of 100 steps each.
+  - After a failed attempt the start state is restored exactly.
+  - Each failed attempt writes a sparse feedback token: [final ball − goal xy, release speed, off-table, timeout] (`examples/baselines/icl/dyn_env.py`).
+- **Agents.** All are trained with PPO (`examples/baselines/icl/ppo_dyn.py`).
+  - **u-aware.** The policy is given the true u and gets one attempt.
+  - **Markov.** The u slot is 0.
+  - **ICL.** û comes from a transformer over the tokens and k/K, trained with an auxiliary MSE loss to u. It uses an asymmetric critic.
+- **Warm-start chain** (same region throughout):
+  1. u-aware, 40M steps on top of a v0 checkpoint;
+  2. Markov, 20M steps;
+  3. ICL, 30M steps at lr 1e-4.
+- **Reward.** Each step pays raw potential. Success pays 1/(1−γ). An unsuccessful end pays Φ_end/(1−γ).
+- All runs were on Tillicum at about 13k samples per second with 1024 envs. Eval uses 2048 episodes per region.
+
+## Bugs fixed along the way
+1. **Joint gradient clipping and a reward exploit.** Gradients for the critic and actor were clipped together, and hovering near the ball collected potential at every step, which beat striking and missing. The privileged policy never struck. Fixes:
+   - clip the critic and actor gradients separately;
+   - pay Φ_end/(1−γ) when an episode ends unsuccessfully.
+2. **Release detection.** The fingers touch the ball at a 3–5 cm gap, so with a 2 cm threshold, "release" fired at the start of the push. Fixes:
+   - raise the release threshold to 7 cm, measured each control step;
+   - apply deceleration only after release.
+
+   The runs from before this fix are kept as `*-v0` and are excluded from the plots.
+
+## Results
+Plot: `logs/plots/dyn_rollball.png`, with the numbers in `logs/plots/dyn_rollball.json`. Values are success within k attempts at k=1 → k=5. Markov and ICL are means over 3 seeds; u-aware is a single seed.
+
+| agent (train region) | narrow | wide | val | test |
+|---|---|---|---|---|
+| u-aware, wide (1 shot) | 0.74 | 0.68 | 0.51 | 0.41 |
+| u-aware, narrow (1 shot) | 0.74 | 0.61 | 0.29 | 0.20 |
+| Markov, wide | 0.42 → 0.81 | 0.22 → 0.49 | 0.01 → 0.04 | 0.00 → 0.02 |
+| Markov, narrow | 0.59 → 0.94 | 0.25 → 0.45 | 0.00 → 0.01 | 0.00 → 0.01 |
+| **ICL, wide** | 0.38 → 0.98 | 0.26 → 0.93 | **0.01 → 0.74** | **0.00 → 0.46** |
+| ICL, narrow | 0.70 → 1.00 | 0.28 → 0.68 | 0.00 → 0.02 | 0.00 → 0.01 |
+
+- **Markov degrades out of range and cannot adapt.** On val and test, the final distance stays at 0.47–0.55 m on every attempt, and 10–24% of attempts roll the ball off the table.
+- **ICL trained on the wide region searches.**
+  - The first attempt is uninformed: on held-out u it is about 0, like Markov.
+  - Its û error drops from 0.75 to 0.15 on val and from 0.9 to 0.27 on test after one attempt.
+  - After 5 attempts it beats the single-shot u-aware policy on val (0.74 vs 0.51) and on test (0.46 vs 0.41).
+- **ICL trained on the narrow region does not extrapolate.**
+  - Within its range it is the best agent (narrow: 0.997 within 5).
+  - Its û does not leave the training range: û error is about 0.54 on val and about 0.67 on test.
+  - It moves the ball closer (0.47 → 0.33 m on val) but almost never succeeds.
+  - This mirrors the clean-trained arm of the FMNIST study: in-context search transfers only to held-out values within about 0.1–0.3 of the training region.
+- **Weakness on the first attempt.** ICL-wide gets 0.38 at k=1 on the narrow region, against 0.59 for Markov-narrow. It spends its first attempt probing rather than striking for the middle of the u range.
+
+## Artifacts
+- Runs: `logs/runs/dyn-rollball-{privileged,markov,icl}-{wide,narrow}-s*` (`results.json`, `checkpoints/final.pt`).
+- Chain script: the session scratchpad `dyn_chain.sh`. It is the same as submitting the commands listed in the implementation doc.

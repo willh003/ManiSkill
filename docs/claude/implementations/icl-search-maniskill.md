@@ -108,3 +108,23 @@ One network with no frozen parts and no separate motor.
   - For flat agents, `goal_acc` is the belief argmax before attempt 1.
 - **Recipe.** privileged goal policy → Markov flat (20M steps, lr 3e-4) → ICL flat (30M steps, lr 1e-4).
 - **Results.** See `experiments/2026-11-29-icl-e2e-rollball.md`. Plot with `plot_e2e.py`.
+
+## Hidden-dynamics RollBall (`RollBallDyn-v1`, 2026-11-29)
+- **Environment.** `mani_skill/envs/tasks/tabletop/roll_ball_dyn.py`.
+  - The rolling deceleration is hidden: `decel = 0.5·2^u` m/s², u ∈ [-1, 1].
+  - It is applied by hand in `_after_simulation_step`, only after release.
+  - Release is detected in `evaluate()`: gap > 7 cm and speed > 0.05.
+  - Reset options: `start`, `start_mask` and `u`, which allow an exact restore.
+  - `feedback()` returns [ball − goal xy, release speed].
+- **Wrapper.** `examples/baselines/icl/dyn_env.py`.
+  - `MultiAttemptDynEnv`: K attempts with an exact restore between them; the token dimension TD=5.
+  - `REGIONS` and `EVAL_SEED` define the narrow, wide, val and test regions of u.
+- **Trainer.** `examples/baselines/icl/ppo_dyn.py`.
+  - `--agent {privileged,markov,icl}` and `--train_region {wide,narrow}`.
+  - `--init_from` zero-pads new input columns.
+  - `--aux_theta` sets the weight of the auxiliary MSE from û to u.
+  - Gradients are clipped per group (critic and actor separately).
+- **Launch commands.** Run on Tillicum with `--num_envs 1024 --precision_ramp 0 0 --critic_warmup_iters 5`:
+  - Markov: `--agent markov --init_from <privileged>/final.pt --total_timesteps 20000000`
+  - ICL: `--agent icl --init_from <markov same seed>/final.pt --lr 1e-4 --total_timesteps 30000000`
+- **Plot.** `plot_dyn.py`. Results are in `experiments/2026-11-29-icl-dyn-rollball.md`.
