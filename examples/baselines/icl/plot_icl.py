@@ -23,7 +23,8 @@ COND = ["test/clean", "test/noisy", "train/clean", "train/noisy"]
 STYLE = {
     "icl-unitvec": ("#124690", "ICL unit vector (PPO)"),
     "icl-sparse": ("#6f96d1", "ICL sparse (PPO)"),
-    "markov": ("#8c8c8c", "Markov expert (PPO)"),
+    "markovclean": ("#4d4d4d", "Markov expert, clean-trained (PPO)"),
+    "markov": ("#a6a6a6", "Markov expert, noise-trained (PPO)"),
     "td3-icl-unitvec": ("#B84A0A", "ICL unit vector (TD3)"),
     "td3-icl-sparse": ("#e39a6c", "ICL sparse (TD3)"),
     "td3-markov": ("#894C12", "Markov (TD3)"),
@@ -34,6 +35,10 @@ STYLE = {
 
 def key_of(r):
     a = r["agent"]
+    if "markovclean" in r.get("name", ""):
+        return "markovclean"
+    if a.startswith("td3-") and "succonly" in r.get("name", ""):
+        return None
     if a == "oracle":
         return f"oracle-{r['feedback']}"
     if a.startswith("td3-"):
@@ -50,7 +55,9 @@ def load(task):
         res = r["results"]
         if r["agent"] == "oracle":  # best of the clean- / noisy-trained classifiers, per condition
             res = {c: max((v[c] for v in res.values()), key=lambda x: x["success_within"][-1]) for c in COND}
-        runs[key_of(r)].append(res)
+        k = key_of(r)
+        if k is not None:
+            runs[k].append(res)
     return runs
 
 
