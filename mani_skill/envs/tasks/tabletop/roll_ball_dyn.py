@@ -3,13 +3,15 @@
 Hidden dynamics theta (one scalar per episode): the ball's rolling deceleration `decel` (m/s^2), applied by hand after
 every physx step as a constant deceleration along the ball's planar velocity (Coulomb-like rolling resistance; PhysX
 spheres otherwise roll forever on the table). Stopping distance from release speed v0 is v0^2 / (2 decel).
-The deceleration only acts once the ball is clear of the gripper (> CLEAR m between ball surface and tcp), so pushing
-the ball feels the same for every theta: nothing about theta is observable before the ball has been released.
+The deceleration only acts once the ball has been released (detected once per control step, from fresh poses: ball
+moving and > CLEAR m between ball surface and tcp), so pushing the ball feels the same for every theta: nothing about theta is observable before the ball has been released.
 It is parameterised by u in [-1, 1]: decel = DECEL_MID * DECEL_RATIO ** u (log-uniform range).
 
 The goal disc position is part of the observation (goal_pos); u is not (privileged_obs only).
 Success: the ball is (nearly) at rest with its centre within `goal_radius` of the goal centre.
-Miss (attempt over without success): the ball was released and has stopped outside the disc, or it fell off the table.
+Miss (attempt over without success): the ball was released and has stopped outside the disc, it fell off the table, or
+the gripper touched it again after the release (one strike per attempt: no dribbling, which would let the robot watch the
+ball slow down and correct within an attempt).
 
 Reset options (used by examples/baselines/icl/dyn_env.py to restore an episode's start exactly between attempts):
   env_idx, start (b, START_DIM) = [ball xy, goal xy, robot qpos noise (9)], start_mask (b,) bool, u (b,) float.
@@ -27,8 +29,9 @@ from mani_skill.utils.structs.pose import Pose
 
 DECEL_MID, DECEL_RATIO = 0.5, 2.0  # decel in [0.25, 1.0] m/s^2 for u in [-1, 1]
 V_STOP = 0.03  # ball counts as at rest below this planar speed (m/s)
-CLEAR = 0.02  # deceleration acts once the ball surface is this far from the tcp
-R_FINAL, R_EASY = 0.1, 0.25
+CLEAR = 0.07  # released: ball moving and its surface this far from the tcp (fingers touch it at 0.03-0.05)
+RETOUCH = 0.05  # after the release, tcp this close to the ball surface again = a second touch (attempt fails)
+R_FINAL, R_EASY = 0.12, 0.25
 QPOS0 = np.array([0.0, np.pi / 8, 0, -np.pi * 5 / 8, 0, np.pi * 3 / 4, np.pi / 4, 0.04, 0.04])
 
 
@@ -116,22 +119,16 @@ class RollBallDynEnv(RollBallEnv):
         return DECEL_MID * DECEL_RATIO ** self.u
 
     def _after_simulation_step(self):
-        if not hasattr(self, "_released"):
+        if not hasattr(self, "_released") or not self._released.any():
             return
         gpu = self.gpu_sim_enabled
         if gpu:
             self.scene.px.gpu_fetch_rigid_dynamic_data()
         v = self.ball.linear_velocity.clone()
         w = self.ball.angular_velocity.clone()
-        p = self.ball.pose.p
         speed = torch.linalg.norm(v[:, :2], dim=1)
-        clear = torch.linalg.norm(p - self.agent.tcp.pose.p, dim=1) > self.ball_radius + CLEAR
-        newly = clear & (speed > 0.05) & ~self._released
-        self.v_release = torch.where(newly, speed, self.v_release)
-        self._released |= newly
-        act = self._released & clear & (p[:, 2] > 0)
-        dt = 1.0 / self.sim_freq
-        new_speed = (speed - self.decel() * dt).clamp(min=0)
+        act = self._released & (self.ball.pose.p[:, 2] > 0)
+        new_speed = (speed - self.decel() / self.sim_freq).clamp(min=0)
         f = torch.where(act & (speed > 1e-6), new_speed / speed.clamp(min=1e-6), torch.ones_like(speed))
         if (f < 1).any():
             v[:, :2] *= f[:, None]
@@ -141,6 +138,12 @@ class RollBallDynEnv(RollBallEnv):
             if gpu:
                 self.scene.px.gpu_apply_rigid_dynamic_data()
 
+    def _update_release(self, speed, gap):
+        newly = ~self._released & (gap > CLEAR) & (speed > 0.05)
+        self.v_release = torch.where(newly, speed, self.v_release)
+        self._released |= newly
+        return newly
+
     # ------------------------------------------------------------------ task state
     def goal_xy(self):
         return self.goal_disc.pose.p[:, :2]
@@ -149,16 +152,18 @@ class RollBallDynEnv(RollBallEnv):
         bxy = self.ball.pose.p[:, :2]
         d = torch.linalg.norm(bxy - self.goal_xy(), dim=1)
         speed = torch.linalg.norm(self.ball.linear_velocity[:, :2], dim=1)
+        gap = torch.linalg.norm(self.ball.pose.p - self.agent.tcp.pose.p, dim=1) - self.ball_radius
         if hasattr(self, "_released"):
+            newly = self._update_release(speed, gap)
             released = self._released
-            self._moved |= speed > 0.05
         else:
-            released = torch.zeros_like(speed, dtype=torch.bool)
+            newly = released = torch.zeros_like(speed, dtype=torch.bool)
         at_rest = released & (speed < V_STOP)
         off = self.ball.pose.p[:, 2] < 0
-        success = at_rest & (d < self.goal_radius_cur) & ~off
-        miss = (at_rest & ~success) | off
-        return dict(success=success, miss=miss, off_table=off, dist=d, potential=self._potential())
+        retouch = released & ~newly & (gap < RETOUCH)
+        success = at_rest & (d < self.goal_radius_cur) & ~off & ~retouch
+        miss = (at_rest & ~success) | off | retouch
+        return dict(success=success, miss=miss, off_table=off, retouch=retouch, dist=d, potential=self._potential())
 
     def feedback(self):
         """What the robot observes at the end of an attempt: final ball xy - goal xy, release speed."""
