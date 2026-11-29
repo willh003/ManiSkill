@@ -1,0 +1,162 @@
+"""K-attempt episodes on RollBallDyn-v1 (hidden rolling deceleration, see mani_skill/envs/tasks/tabletop/roll_ball_dyn.py).
+
+Episode: a hidden dynamics parameter u (decel = 0.5 * 2**u m/s^2), a ball start and a goal disc are drawn; up to K
+attempts of at most T_att control steps each.
+  - the ball comes to rest inside the goal disc  -> reward +1, episode ends (terminal)
+  - it comes to rest outside, falls off the table, or the attempt times out -> the sim is restored to the episode's start
+    state (same u, ball, goal, robot qpos), k += 1, and a token describing what was observed is written
+  - after the K-th failed attempt the episode ends
+Token of a failed attempt (what the robot saw, no privileged info):
+  [final ball xy - goal xy (2) | ball speed at release (1) | fell off the table (1) | timed out (1)]
+Reward (training): as attempt_env.py: 1[success] (+ potential-based shaping); ppo_dyn --reward dense instead uses
+success/(1-gamma) + shaping * Phi'.
+
+Splits of u (held out by region, never mixed): see REGIONS. Training uses one region; evaluation uses fixed, seeded
+draws of (u, start) per region.
+"""
+import gymnasium as gym
+import torch
+
+import mani_skill.envs  # noqa: F401  (registers RollBallDyn-v1)
+
+TD = 5
+# |u| ranges; u = sign * U(lo, hi)
+REGIONS = {"narrow": (0.0, 0.25), "wide": (0.0, 0.7), "val": (0.7, 0.8), "test": (0.8, 1.0)}
+EVAL_SEED = {"narrow": 11, "wide": 12, "val": 13, "test": 14}
+
+
+def sample_u(region, m, device, g=None):
+    lo, hi = REGIONS[region]
+    mag = lo + (hi - lo) * torch.rand(m, device=device, generator=g)
+    sign = torch.where(torch.rand(m, device=device, generator=g) < 0.5, -1.0, 1.0)
+    return sign * mag
+
+
+class MultiAttemptDynEnv:
+    def __init__(self, num_envs, K, T_att=100, gamma=0.98, shaping=1.0, seed=0, sim_kwargs=None):
+        self.K, self.gamma, self.shaping, self.T_att = K, gamma, shaping, T_att
+        self.env = gym.make("RollBallDyn-v1", num_envs=num_envs, obs_mode="state", reward_mode="normalized_dense",
+                            sim_backend="gpu", **(sim_kwargs or {})).unwrapped
+        self.n, self.dev = num_envs, self.env.device
+        self.TD = TD
+        self.act_dim = self.env.single_action_space.shape[0]
+        self.act_low = torch.as_tensor(self.env.single_action_space.low, device=self.dev)
+        self.act_high = torch.as_tensor(self.env.single_action_space.high, device=self.dev)
+        obs, _ = self.env.reset(seed=seed)
+        self.obs, self.obs_dim, self.priv_dim = obs, obs.shape[1], 1
+        n, dev = self.n, self.dev
+        self.u = torch.zeros(n, device=dev)
+        self.t = torch.zeros(n, dtype=torch.long, device=dev)
+        self.k = torch.zeros(n, dtype=torch.long, device=dev)
+        self.tok = torch.zeros(n, K, TD, device=dev)
+        self.phi = torch.zeros(n, device=dev)
+        self.active = torch.ones(n, dtype=torch.bool, device=dev)
+
+    # ------------------------------------------------------------------ episodes
+    def _reset_envs(self, idx, new, start=None):
+        """Reset sub-envs idx; new (len(idx),) bool: fresh start (new episode) vs restore the stored start."""
+        if len(idx) == 0:
+            return
+        e = self.env
+        st = e.start_params[idx].clone()
+        mask = ~new
+        if start is not None:  # explicit starts for new episodes (eval)
+            st = torch.where(new[:, None], start, st)
+            mask = torch.ones_like(new)
+        obs, _ = e.reset(options=dict(env_idx=idx, start=st, start_mask=mask, u=self.u[idx]))
+        self.obs = obs
+        self.phi[idx] = e.potential(e.evaluate())[idx]
+
+    def begin(self, idx, u, start=None):
+        self.u[idx] = u
+        self.t[idx] = 0
+        self.k[idx] = 0
+        self.tok[idx] = 0
+        self.active[idx] = True
+        self._reset_envs(idx, torch.ones(len(idx), dtype=torch.bool, device=self.dev), start)
+
+    # ------------------------------------------------------------------ step
+    def step(self, action, train_region=None):
+        """action (n, act_dim) in [-1, 1]. Returns dict of (n,) tensors: reward, success, attempt_fail, timeout, off,
+        dist (final ball-goal distance of attempts that ended this step), done, k_before.
+        train_region: finished episodes restart with u from that region; otherwise they become inactive (eval)."""
+        e = self.env
+        a = self.act_low + (action.clamp(-1, 1) + 1) * 0.5 * (self.act_high - self.act_low)
+        obs, _, _, _, info = e.step(a)
+        self.obs = obs
+        success = info["success"] & self.active
+        self.t += 1
+        timeout = ~info["success"] & ~info["miss"] & (self.t >= self.T_att)
+        fail = self.active & ~success & (info["miss"] | timeout)
+        ended = success | fail
+        fb = e.feedback()
+        dist = info["dist"]
+        tok = torch.cat([fb, info["off_table"].float()[:, None], timeout.float()[:, None]], 1)
+        k_before = self.k.clone()
+        fi = fail.nonzero().squeeze(1)
+        slot = self.k.clamp(max=self.K - 1)
+        self.tok[fi, slot[fi]] = tok[fi]
+        self.k += fail.long()
+        done = success | (fail & (self.k >= self.K))
+        restore = fail & ~done
+        r_shape = -self.phi.clone()
+        reward = success.float()
+        self.phi = e.potential(info)
+        ridx = restore.nonzero().squeeze(1)
+        self.t[ridx] = 0
+        if train_region is not None:
+            didx = done.nonzero().squeeze(1)
+            if len(didx):
+                self.u[didx] = sample_u(train_region, len(didx), self.dev)
+                self.t[didx] = 0
+                self.k[didx] = 0
+                self.tok[didx] = 0
+            idx = torch.cat([ridx, didx])
+            new = torch.cat([torch.zeros(len(ridx), dtype=torch.bool, device=self.dev),
+                             torch.ones(len(didx), dtype=torch.bool, device=self.dev)])
+        else:
+            self.active &= ~done
+            idx, new = ridx, torch.zeros(len(ridx), dtype=torch.bool, device=self.dev)
+        if len(idx):
+            order = torch.argsort(idx)
+            self._reset_envs(idx[order], new[order])
+        phi_next = torch.where(done, torch.zeros_like(self.phi), self.phi)
+        r_shape += self.gamma * phi_next
+        reward = reward + self.shaping * r_shape * (self.active | done).float()
+        return dict(reward=reward, success=success, attempt_fail=fail, timeout=fail & timeout, off=fail & info["off_table"],
+                    ended=ended, dist=dist, done=done, k_before=k_before, release=fb[:, 2])
+
+    # ------------------------------------------------------------------ observations
+    def priv(self):
+        return self.u[:, None]
+
+    def t_frac(self):
+        return self.t.float() / self.T_att
+
+    def k_frac(self):
+        return self.k.float() / self.K
+
+    def set_precision(self, f):
+        self.env.set_precision(f)
+
+
+@torch.no_grad()
+def selftest():
+    torch.manual_seed(0)
+    E = MultiAttemptDynEnv(32, K=3, T_att=10)
+    idx = torch.arange(E.n, device=E.dev)
+    E.begin(idx, sample_u("wide", E.n, E.dev))
+    st0 = E.env.get_state().clone()
+    for _ in range(10):
+        o = E.step(torch.rand(E.n, E.act_dim, device=E.dev) * 2 - 1)
+    m = (E.k == 1) & o["timeout"]
+    diff = (E.env.get_state() - st0).abs()[m].max().item()
+    print(f"restored-after-timeout max state diff {diff:.2e}; timed out {m.sum().item()}/{E.n}; obs {E.obs_dim} act {E.act_dim}")
+    assert diff < 1e-5 and m.sum() > 0
+    assert torch.all(E.tok[m, 0, 4] == 1) and torch.all(E.t[m] == 0)
+    print("token[0]", E.tok[0, 0].tolist())
+    E.env.close()
+
+
+if __name__ == "__main__":
+    selftest()

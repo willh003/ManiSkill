@@ -1,0 +1,203 @@
+"""RollBallDyn-v1: roll the ball so that it comes to rest inside a goal disc, under a HIDDEN rolling resistance.
+
+Hidden dynamics theta (one scalar per episode): the ball's rolling deceleration `decel` (m/s^2), applied by hand after
+every physx step as a constant deceleration along the ball's planar velocity (Coulomb-like rolling resistance; PhysX
+spheres otherwise roll forever on the table). Stopping distance from release speed v0 is v0^2 / (2 decel).
+The deceleration only acts once the ball is clear of the gripper (> CLEAR m between ball surface and tcp), so pushing
+the ball feels the same for every theta: nothing about theta is observable before the ball has been released.
+It is parameterised by u in [-1, 1]: decel = DECEL_MID * DECEL_RATIO ** u (log-uniform range).
+
+The goal disc position is part of the observation (goal_pos); u is not (privileged_obs only).
+Success: the ball is (nearly) at rest with its centre within `goal_radius` of the goal centre.
+Miss (attempt over without success): the ball was released and has stopped outside the disc, or it fell off the table.
+
+Reset options (used by examples/baselines/icl/dyn_env.py to restore an episode's start exactly between attempts):
+  env_idx, start (b, START_DIM) = [ball xy, goal xy, robot qpos noise (9)], start_mask (b,) bool, u (b,) float.
+After a reset, self.start_params[env_idx] holds the start that was used and self.u[env_idx] the dynamics.
+"""
+import numpy as np
+import sapien
+import torch
+from transforms3d.euler import euler2quat
+
+from mani_skill.envs.tasks.tabletop.roll_ball import RollBallEnv
+from mani_skill.utils.building import actors
+from mani_skill.utils.registration import register_env
+from mani_skill.utils.structs.pose import Pose
+
+DECEL_MID, DECEL_RATIO = 0.5, 2.0  # decel in [0.25, 1.0] m/s^2 for u in [-1, 1]
+V_STOP = 0.03  # ball counts as at rest below this planar speed (m/s)
+CLEAR = 0.02  # deceleration acts once the ball surface is this far from the tcp
+R_FINAL, R_EASY = 0.1, 0.25
+QPOS0 = np.array([0.0, np.pi / 8, 0, -np.pi * 5 / 8, 0, np.pi * 3 / 4, np.pi / 4, 0.04, 0.04])
+
+
+@register_env("RollBallDyn-v1", max_episode_steps=100)
+class RollBallDynEnv(RollBallEnv):
+    START_DIM = 2 + 2 + 9
+
+    def __init__(self, *args, **kwargs):
+        self.goal_radius_cur = R_FINAL
+        super().__init__(*args, **kwargs)
+
+    def _load_scene(self, options: dict):
+        super()._load_scene(options)
+        self.goal_disc = actors.build_red_white_target(self.scene, radius=R_FINAL, thickness=1e-5, name="goal_disc",
+                                                       add_collision=False, body_type="kinematic",
+                                                       initial_pose=sapien.Pose(p=[0, -0.45, 1e-3], q=euler2quat(0, np.pi / 2, 0)))
+
+    def set_precision(self, f):
+        self.goal_radius_cur = R_EASY + float(np.clip(f, 0, 1)) * (R_FINAL - R_EASY)
+
+    # ------------------------------------------------------------------ reset
+    def sample_start(self, b, g=None):
+        dev = self.device
+        r = lambda: torch.rand(b, device=dev, generator=g)
+        s = torch.zeros(b, self.START_DIM, device=dev)
+        s[:, 0] = (r() * 2 - 1) * 0.3 - 0.1  # ball x (RollBall-v1 ranges)
+        s[:, 1] = r() * 0.2 + 0.5  # ball y
+        s[:, 2] = (r() * 2 - 1) * 0.3 - 0.1  # goal x
+        s[:, 3] = r() * 0.3 - 0.6  # goal y in [-0.6, -0.3]: 0.8-1.3 m from the ball
+        s[:, 4:13] = torch.randn(b, 9, device=dev, generator=g) * self.robot_init_qpos_noise
+        return s
+
+    def _alloc(self):
+        if not hasattr(self, "start_params"):
+            n, dev = self.num_envs, self.device
+            self.start_params = torch.zeros(n, self.START_DIM, device=dev)
+            self.u = torch.zeros(n, device=dev)
+            self._moved = torch.zeros(n, dtype=torch.bool, device=dev)
+            self._released = torch.zeros(n, dtype=torch.bool, device=dev)
+            self.v_release = torch.zeros(n, device=dev)
+            self.reached_status = self.reached_status.to(dev)
+
+    def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
+        self._alloc()
+        options = options or {}
+        b = len(env_idx)
+
+        def pick(v):
+            v = torch.as_tensor(v, device=self.device)
+            return v[env_idx] if (len(v) == self.num_envs and b != self.num_envs) else v
+
+        start = self.sample_start(b)
+        if options.get("start") is not None:
+            mask = options.get("start_mask")
+            mask = torch.ones(b, dtype=torch.bool, device=self.device) if mask is None else pick(mask).bool()
+            start = torch.where(mask[:, None], pick(options["start"]).float(), start)
+        u = pick(options["u"]).float() if options.get("u") is not None else torch.rand(b, device=self.device) * 2 - 1
+        self.start_params[env_idx] = start
+        self.u[env_idx] = u
+        with torch.device(self.device):
+            self.table_scene.initialize(env_idx)
+            qpos = torch.tensor(QPOS0, dtype=torch.float32).repeat(b, 1)
+            qpos[:, :9] += start[:, 4:13]
+            qpos[:, -2:] = 0.04
+            self.agent.reset(qpos)
+            self.agent.robot.set_pose(Pose.create_from_pq(p=[-0.1, 1.0, 0], q=[0.7071, 0, 0, -0.7072]))
+            xyz = torch.zeros((b, 3))
+            xyz[:, :2] = start[:, :2]
+            xyz[:, 2] = self.ball_radius
+            self.ball.set_pose(Pose.create_from_pq(p=xyz, q=[1, 0, 0, 0]))
+            self.ball.set_linear_velocity(torch.zeros(b, 3))
+            self.ball.set_angular_velocity(torch.zeros(b, 3))
+            g = torch.zeros((b, 3))
+            g[:, :2] = start[:, 2:4]
+            g[:, 2] = 1e-3
+            self.goal_disc.set_pose(Pose.create_from_pq(p=g, q=euler2quat(0, np.pi / 2, 0)))
+            self.goal_region.set_pose(Pose.create_from_pq(p=torch.tensor([[0.0, 0.0, -10.0]]).repeat(b, 1)))  # unused
+        self.reached_status[env_idx] = 0.0
+        self._moved[env_idx] = False
+        self._released[env_idx] = False
+        self.v_release[env_idx] = 0.0
+
+    # ------------------------------------------------------------------ hidden dynamics
+    def decel(self):
+        return DECEL_MID * DECEL_RATIO ** self.u
+
+    def _after_simulation_step(self):
+        if not hasattr(self, "_released"):
+            return
+        gpu = self.gpu_sim_enabled
+        if gpu:
+            self.scene.px.gpu_fetch_rigid_dynamic_data()
+        v = self.ball.linear_velocity.clone()
+        w = self.ball.angular_velocity.clone()
+        p = self.ball.pose.p
+        speed = torch.linalg.norm(v[:, :2], dim=1)
+        clear = torch.linalg.norm(p - self.agent.tcp.pose.p, dim=1) > self.ball_radius + CLEAR
+        newly = clear & (speed > 0.05) & ~self._released
+        self.v_release = torch.where(newly, speed, self.v_release)
+        self._released |= newly
+        act = self._released & clear & (p[:, 2] > 0)
+        dt = 1.0 / self.sim_freq
+        new_speed = (speed - self.decel() * dt).clamp(min=0)
+        f = torch.where(act & (speed > 1e-6), new_speed / speed.clamp(min=1e-6), torch.ones_like(speed))
+        if (f < 1).any():
+            v[:, :2] *= f[:, None]
+            w *= f[:, None]  # keep the rolling constraint, so table friction does not undo the change
+            self.ball.set_linear_velocity(v)
+            self.ball.set_angular_velocity(w)
+            if gpu:
+                self.scene.px.gpu_apply_rigid_dynamic_data()
+
+    # ------------------------------------------------------------------ task state
+    def goal_xy(self):
+        return self.goal_disc.pose.p[:, :2]
+
+    def evaluate(self):
+        bxy = self.ball.pose.p[:, :2]
+        d = torch.linalg.norm(bxy - self.goal_xy(), dim=1)
+        speed = torch.linalg.norm(self.ball.linear_velocity[:, :2], dim=1)
+        if hasattr(self, "_released"):
+            released = self._released
+            self._moved |= speed > 0.05
+        else:
+            released = torch.zeros_like(speed, dtype=torch.bool)
+        at_rest = released & (speed < V_STOP)
+        off = self.ball.pose.p[:, 2] < 0
+        success = at_rest & (d < self.goal_radius_cur) & ~off
+        miss = (at_rest & ~success) | off
+        return dict(success=success, miss=miss, off_table=off, dist=d, potential=self._potential())
+
+    def feedback(self):
+        """What the robot observes at the end of an attempt: final ball xy - goal xy, release speed."""
+        return torch.cat([self.ball.pose.p[:, :2] - self.goal_xy(), self.v_release[:, None]], 1)
+
+    def _potential(self):
+        """RollBall-v1's dense reward towards the goal (reach the hit pose, then ball-goal distance), scaled to [0, 1]."""
+        g = self.goal_xy()
+        bp = self.ball.pose.p
+        u = bp[:, :2] - g
+        u = u / torch.linalg.norm(u, dim=1, keepdim=True).clamp(min=1e-6)
+        hit_p = bp.clone()
+        hit_p[:, :2] += u * (self.ball_radius + 0.05)
+        dh = torch.linalg.norm(hit_p - self.agent.tcp.pose.p, dim=1)
+        if self.reached_status.device != dh.device:
+            self.reached_status = self.reached_status.to(dh.device)
+        self.reached_status[dh < 0.04] = 1.0
+        r = self.reached_status
+        dg = torch.linalg.norm(bp[:, :2] - g, dim=1)
+        return (20 * (1 - torch.tanh(dg)) * r + (1 - torch.tanh(2 * dh)) * (1 - r) + r) / 21.0
+
+    def potential(self, info):
+        return info["potential"]
+
+    def privileged_obs(self):
+        return self.u[:, None]
+
+    def _get_obs_extra(self, info: dict):
+        obs = dict(tcp_pose=self.agent.tcp.pose.raw_pose)
+        if self.obs_mode_struct.use_state:
+            g = self.goal_disc.pose.p
+            obs.update(goal_pos=g, ball_pose=self.ball.pose.raw_pose, ball_vel=self.ball.linear_velocity,
+                       tcp_to_ball_pos=self.ball.pose.p - self.agent.tcp.pose.p, ball_to_goal_pos=g - self.ball.pose.p)
+        return obs
+
+    def compute_dense_reward(self, obs, action, info):
+        r = info["potential"] * 21.0
+        r[info["success"]] = 30.0
+        return r
+
+    def compute_normalized_dense_reward(self, obs, action, info):
+        return self.compute_dense_reward(obs, action, info) / 30.0

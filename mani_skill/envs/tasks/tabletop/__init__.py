@@ -22,5 +22,6 @@ from .pick_cube_bias import PickCubeBiasEnv
 from .peg_insertion_side_bias import PegInsertionSideBiasEnv
 from .pick_clutter_ycb_cond import PickClutterYCBCondEnv
 from .roll_ball_search import RollBallSearchEnv
+from .roll_ball_dyn import RollBallDynEnv
 from .pick_clutter_ycb_search import PickClutterYCBSearchEnv
 from .push_t_search import PushTSearchEnv
