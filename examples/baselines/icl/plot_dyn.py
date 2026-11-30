@@ -25,7 +25,13 @@ from ppo_dyn import LOG_ROOT  # noqa: E402
 
 REG = ["narrow", "wide", "val", "test"]
 TITLE = {"narrow": "|u| ≤ 0.25", "wide": "|u| ≤ 0.7 (train)", "val": "val: 0.7 < |u| ≤ 0.8", "test": "test: 0.8 < |u| ≤ 1"}
-STYLE = {
+# default view: the wide-trained, no-u-input arms (+ u-aware oracle); --all shows every arm (ALL_STYLE)
+MAIN_STYLE = {
+    "icl-nou-wide": ("#124690", "-", "ICL (no u input), trained on |u| ≤ 0.7"),
+    "markov-nou-wide": ("#a6a6a6", "-", "Markov (no u input), trained on |u| ≤ 0.7"),
+    "privileged-wide": ("#E97BA4", "--", "u-aware oracle (true u given, 1 attempt), trained on |u| ≤ 0.7"),
+}
+ALL_STYLE = {
     "icl-wide": ("#124690", "-", "ICL, trained on wide u"),
     "icl-narrow": ("#7fa3d9", "-", "ICL, trained on narrow u"),
     "icl-noaux-wide": ("#B84A0A", "-", "ICL, wide u, no supervised u loss (aux_theta 0)"),
@@ -38,7 +44,7 @@ STYLE = {
 }
 
 
-def load(fname):
+def load(fname, STYLE):
     runs = {}
     for k in STYLE:
         # exact seed dirs only (skips superseded *-v0 runs from before the release-detection fix)
@@ -53,11 +59,13 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--metric", choices=["perf", "pass"], default="perf")
     p.add_argument("--out", default=None)
+    p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
     a = p.parse_args()
-    a.out = a.out or str(LOG_ROOT / "plots" / ("dyn_rollball_perf.png" if a.metric == "perf" else "dyn_rollball.png"))
+    STYLE = ALL_STYLE if a.all else MAIN_STYLE
+    a.out = a.out or str(LOG_ROOT / "plots" / (f"dyn_rollball_{a.metric}{'_all' if a.all else ''}.png"))
     key = "perf_at_k" if a.metric == "perf" else "success_within"
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
-    runs = load("perf.json" if a.metric == "perf" else "results.json")
+    runs = load("perf.json" if a.metric == "perf" else "results.json", STYLE)
     fig, axs = plt.subplots(2, len(REG), figsize=(3.4 * len(REG), 6.2), squeeze=False)
     summary = {}
     for j, reg in enumerate(REG):
