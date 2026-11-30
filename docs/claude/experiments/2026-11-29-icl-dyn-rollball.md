@@ -126,6 +126,32 @@ Focus is now on the wide-trained arms with no u input. The other arms are ablati
 - **No drop after a success.** Tokens from successful attempts were never seen in training, yet the policy repeats the successful strike: perf@k stays flat for k ≥ 2.
 - **Why Markov is weak even on the training range.** u is hidden in every episode. A single blind strike covers only about ±12% of the deceleration (disc radius 0.12 at about 1 m), which is about 25% of the u range. Markov's 0.27–0.28 is at that limit, and its success falls from about 0.95 at |u| < 0.1 to about 0.3 at |u| 0.6–0.7 (seeds 1 and 2).
 
+## ICL + observed u input, noisy in training and clean at eval (`--u_obs_noise 0.5`, 3 seeds, 2026-11-30)
+- **Setup.**
+  - ICL with no u slot, plus `u_obs` appended as the last motor input. In training, `u_obs = u + σ·N(0,1)` with σ ~ U(0, 0.5), drawn per episode. At eval `u_obs = u`.
+  - Warm-started from `icl-nou-wide-s{s}` with a zero-initialized column, 30M steps.
+  - Runs: `dyn-rollball-icl-uobs-wide-s*`, plotted in orange.
+- **perf@k**, attempt 1 → attempts 2–5:
+
+  | | val | test |
+  |---|---|---|
+  | seed 1 | 0.52 → 0.63–0.71 | 0.35 → 0.48–0.58 |
+  | seed 2 | 0.41 → 0.54–0.57 | 0.26 → 0.39–0.43 |
+  | seed 0 (weak, like its ICL init) | 0.09 → about 0.25 | 0.06 → about 0.20 |
+  | mean of 3 | 0.34 → 0.49 | 0.23 → 0.37–0.40 |
+  | u-aware oracle, 1 attempt | 0.50 | 0.40 |
+
+- **Attempt 1 uses the input.** Val goes 0.06 → 0.34 and test 0.03 → 0.23.
+- **Attempts 2+ combine the input with feedback.** Seed 1 is above the u-aware oracle on held-out u: 0.71 vs 0.50 on val, 0.58 vs 0.40 on test.
+- **Seed 1 declines on the last attempts** (val 0.71 → 0.63, test 0.58 → 0.48). This is likely the never-trained post-success tokens: in training, a success ends the episode. The continue-on-success training (`icl-cont-wide`) addresses this.
+
+## Speed cap check (2026-11-30)
+- **Policy strike.** The u-aware policy releases the ball at most about 0.98 m/s toward the goal. Feeding it u > 1 makes the strike collapse (0.54 m/s at u = 1.5).
+- **Physical capability.** CEM over open-loop actions, started from that strike, reaches 1.33 m/s and was still improving.
+- **Needed speed.** About 1.2–1.3 m/s for high-decel test goals.
+- **Conclusion.** The cap at about 1.05 m/s is learned, not physical. All policies undershoot high-decel test goals because of it.
+- Script: scratchpad `speed_cap.py`. Per-attempt signed-miss diagnostic: scratchpad `overshoot_diag.py`.
+
 ## Artifacts
 - Runs: `logs/runs/dyn-rollball-{privileged,markov,icl}-{wide,narrow}-s*` (`results.json`, `checkpoints/final.pt`).
 - Chain script: the session scratchpad `dyn_chain.sh`. It is the same as submitting the commands listed in the implementation doc.
