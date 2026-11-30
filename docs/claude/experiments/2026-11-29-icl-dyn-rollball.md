@@ -161,6 +161,25 @@ Focus is now on the wide-trained arms with no u input. The other arms are ablati
 - **No late-attempt decline in either arm.** ICL-nou never declined; only the uobs seed 1 did. So continue-on-success training is not needed when the policy has no u input.
 - **Training tokens didn't change anything.** Post-success tokens in training change neither the precision of attempts 2+ nor attempt 1. Attempt 1 is a blind strike in both arms.
 
+## Launched 2026-11-30 (commit 4a51ae2, Tillicum jobs 543707–543752)
+Two attempts to separate "can ICL infer the unseen u" from "can the arm produce the needed strike".
+
+1. **Far training goals** (`--train_goal_y_lo -0.95`).
+   - Training goals sit 0.8–1.65 m from the ball. Eval goals are unchanged (0.8–1.3 m, same seeded draws).
+   - At u = 0.7 the farthest training goals already need about the release speeds the test u = 1 goals need. Test u stays held out.
+   - CEM over open-loop actions reaches ≥ 1.59 m/s (still rising after 80 iterations), so the arm can do it.
+   - Runs:
+     - `markov-far-s*`: init `markov-nou-wide-s*`, 40M.
+     - `icl-cont-far-s*`: init `markov-far-s*`, continue-on-success, 30M.
+     - `privileged-far-s0`: init `privileged-wide-s0`, 30M.
+2. **Windowed (interpolation) split**, regions `win_*` in `dyn_env.REGIONS`.
+   - Train |u| ∈ [0, .25] ∪ [.4, .6] ∪ [.75, 1]; val (.25, .4); test (.6, .75).
+   - Every test u lies between training u's.
+   - Runs:
+     - `markov-win-s*`: from scratch, 60M. It cannot warm-start from `markov-nou-wide`, which saw |u| ≤ 0.7 and so the test gap.
+     - `icl-cont-win-s*`: init `markov-win-s*`.
+     - `privileged-win-s0`: from scratch, 80M.
+
 ## Speed cap check (2026-11-30)
 - **Policy strike.** The u-aware policy releases the ball at most about 0.98 m/s toward the goal. Feeding it u > 1 makes the strike collapse (0.54 m/s at u = 1.5).
 - **Physical capability.** CEM over open-loop actions, started from that strike, reaches 1.33 m/s and was still improving.
