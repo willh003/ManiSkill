@@ -64,8 +64,11 @@ def main():
     p.add_argument("--metric", choices=["perf", "pass"], default="perf")
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
+    p.add_argument("--arms", nargs="+", default=None, help="only these arm keys, e.g. icl-cont-wide markov-nou-wide")
     a = p.parse_args()
     STYLE = ALL_STYLE if a.all else MAIN_STYLE
+    if a.arms:
+        STYLE = {k: v for k, v in {**ALL_STYLE, **MAIN_STYLE}.items() if k in a.arms}
     a.out = a.out or str(LOG_ROOT / "plots" / (f"dyn_rollball_{a.metric}{'_all' if a.all else ''}.png"))
     key = "perf_at_k" if a.metric == "perf" else "success_within"
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
