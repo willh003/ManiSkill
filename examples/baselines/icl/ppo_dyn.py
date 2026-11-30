@@ -113,6 +113,10 @@ def parse():
     p.add_argument("--u_obs_noise", type=float, default=None,
                    help="icl --no_u_slot only: also give the policy an observed u = u + sigma*N(0,1), sigma ~ U(0, this) "
                         "per episode in training; evaluation always uses the clean u")
+    p.add_argument("--continue_on_success", action="store_true",
+                   help="training episodes always run all K attempts: a success pays its bonus, then the start state is "
+                        "restored (token written) like a failure; done only after attempt K. Periodic/final evals in "
+                        "ppo_dyn keep the standard mode (use eval_perf_dyn.py for perf@k)")
     p.add_argument("--eval_every", type=int, default=100)
     p.add_argument("--eval_n", type=int, default=512)
     p.add_argument("--eval_regions", nargs="+", default=["val"])
@@ -199,6 +203,7 @@ def evaluate(agent, E, n, regions):
     agent.eval()
     E.set_precision(1.0)
     noise, E.u_obs_noise = E.u_obs_noise, 0.0  # evaluation always sees the clean u
+    cont, E.continue_on_success = E.continue_on_success, False  # standard (stop at first success) eval
     res = {}
     for reg in regions:
         g = torch.Generator(device=E.dev).manual_seed(EVAL_SEED[reg])
@@ -207,6 +212,7 @@ def evaluate(agent, E, n, regions):
         parts = [rollout_eval(agent, E, u_all[i:i + E.n], st_all[i:i + E.n]) for i in range(0, n, E.n)]
         res[reg] = summarize({k: torch.cat([p[k] for p in parts]) for k in parts[0]}, E.K)
     E.u_obs_noise = noise
+    E.continue_on_success = cont
     agent.train()
     return res
 
@@ -219,6 +225,7 @@ def main():
     run = RunDir(out, args)
     E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed)
     E.u_obs_noise = args.u_obs_noise or 0.0
+    E.continue_on_success = args.continue_on_success
     dev = E.dev
     agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K, u_slot=not args.no_u_slot,
                      u_input=args.u_obs_noise is not None).to(dev)
@@ -290,7 +297,7 @@ def main():
         E.begin(torch.arange(n, device=dev), sample_u(args.train_region, n, dev))
 
     t_start, t_ck = time.time(), time.time()
-    zero_stats = lambda: dict(ep=0, succ=0.0, att=0.0, ends=0, dist=0.0, to=0.0, off=0.0)
+    zero_stats = lambda: dict(ep=0, succ=0.0, att=0.0, ends=0, asucc=0.0, dist=0.0, to=0.0, off=0.0)
     stats = zero_stats()
     if it0 < n_iters:
         restart_training()
@@ -321,6 +328,7 @@ def main():
                 stats["att"] += torch.where(o["success"], k_before + 1, torch.full_like(k_before, args.K + 1))[d].float().sum().item()
             en = o["ended"]
             stats["ends"] += en.sum().item()
+            stats["asucc"] += o["success"].sum().item()
             stats["dist"] += o["dist"][en].sum().item()
             stats["to"] += o["timeout"].sum().item()
             stats["off"] += o["off"].sum().item()
@@ -388,7 +396,8 @@ def main():
             if stats["ep"]:
                 m.update(train_success=stats["succ"] / stats["ep"], train_mean_attempts=stats["att"] / stats["ep"])
             if stats["ends"]:
-                m.update(train_final_dist=stats["dist"] / stats["ends"], train_timeout_frac=stats["to"] / stats["ends"],
+                m.update(train_attempt_success=stats["asucc"] / stats["ends"],
+                         train_final_dist=stats["dist"] / stats["ends"], train_timeout_frac=stats["to"] / stats["ends"],
                          train_off_frac=stats["off"] / stats["ends"])
             stats = zero_stats()
             if it1 % args.eval_every == 0 or it1 == n_iters:
