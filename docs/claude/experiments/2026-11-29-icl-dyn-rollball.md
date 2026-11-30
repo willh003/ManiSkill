@@ -103,6 +103,29 @@ Plot: `logs/plots/dyn_rollball.png`, with the numbers in `logs/plots/dyn_rollbal
 - **The search encodes u implicitly.** The detached probe reads u from the features with error about 0.15 on val after one attempt (seeds 1–2), close to the supervised arm, with no u signal reaching the policy.
 - **Markov from scratch generalizes better than Markov warm-started from the u-aware policy** (val 0.19 vs 0.04). It still has no adaptation: its distance is flat across attempts, so the gain is a more conservative average strike, not search.
 
+## perf@k: the main view (2026-11-30)
+Focus is now on the wide-trained arms with no u input. The other arms are ablations, plotted with `plot_dyn.py --all`.
+
+- **Method.**
+  - perf@k is the success rate of attempt k itself. Every episode runs all 5 attempts: `dyn_env.continue_on_success`, eval only, restores the start state after a success too.
+  - Script: `eval_perf_dyn.py RUN...` writes `<run>/perf.json`, 2048 episodes per region, with the same (u, start) draws as the final eval.
+  - Plot: `plot_dyn.py`, which defaults to `--metric perf` and writes `logs/plots/dyn_rollball_perf.png`.
+  - pass@k recomputed from these rollouts matches the training-time eval.
+- **Results**, perf@k at k = 1 → 2 → 5, mean of 3 seeds:
+
+  | | train \|u\| ≤ 0.7 | val | test |
+  |---|---|---|---|
+  | ICL, no u input | 0.31 → 0.61 → 0.63 | 0.07 → 0.46 → 0.47 | 0.03 → 0.34 → 0.37 |
+  | Markov, no u input | 0.27 → 0.27 → 0.28 | 0.06 → 0.06 → 0.06 | 0.03 → 0.02 → 0.03 |
+  | u-aware oracle, 1 attempt | 0.70 | 0.50 | 0.40 |
+
+  - Seeds 1 and 2 on their own: val 0.57–0.60 and test 0.43–0.47 from attempt 2 on, which is at or above the oracle.
+  - Seed 0 reaches about 0.22 on val.
+- **Markov's perf@k is flat.** Each attempt is an independent draw, so pass@k for Markov rises only through action noise.
+- **ICL identifies the damping in one probe, then plateaus.** There is no further refinement after attempt 2, even though the per-attempt success is below 1. That leaves room for multi-step refinement.
+- **No drop after a success.** Tokens from successful attempts were never seen in training, yet the policy repeats the successful strike: perf@k stays flat for k ≥ 2.
+- **Why Markov is weak even on the training range.** u is hidden in every episode. A single blind strike covers only about ±12% of the deceleration (disc radius 0.12 at about 1 m), which is about 25% of the u range. Markov's 0.27–0.28 is at that limit, and its success falls from about 0.95 at |u| < 0.1 to about 0.3 at |u| 0.6–0.7 (seeds 1 and 2).
+
 ## Artifacts
 - Runs: `logs/runs/dyn-rollball-{privileged,markov,icl}-{wide,narrow}-s*` (`results.json`, `checkpoints/final.pt`).
 - Chain script: the session scratchpad `dyn_chain.sh`. It is the same as submitting the commands listed in the implementation doc.
