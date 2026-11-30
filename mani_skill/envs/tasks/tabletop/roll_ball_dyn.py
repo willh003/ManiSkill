@@ -32,6 +32,7 @@ V_STOP = 0.03  # ball counts as at rest below this planar speed (m/s)
 CLEAR = 0.07  # released: ball moving and its surface this far from the tcp (fingers touch it at 0.03-0.05)
 RETOUCH = 0.05  # after the release, tcp this close to the ball surface again = a second touch (attempt fails)
 R_FINAL, R_EASY = 0.12, 0.25
+GOAL_Y_LO, GOAL_Y_HI = -0.6, -0.3
 QPOS0 = np.array([0.0, np.pi / 8, 0, -np.pi * 5 / 8, 0, np.pi * 3 / 4, np.pi / 4, 0.04, 0.04])
 
 
@@ -41,6 +42,9 @@ class RollBallDynEnv(RollBallEnv):
 
     def __init__(self, *args, **kwargs):
         self.goal_radius_cur = R_FINAL
+        # goal y is sampled in [goal_y_lo, -0.3]; -0.6 (0.8-1.3 m from the ball) is the eval / default range.
+        # ppo_dyn --train_goal_y_lo lowers it in training only (farther goals: harder strikes without new u)
+        self.goal_y_lo = GOAL_Y_LO
         super().__init__(*args, **kwargs)
 
     def _load_scene(self, options: dict):
@@ -60,7 +64,7 @@ class RollBallDynEnv(RollBallEnv):
         s[:, 0] = (r() * 2 - 1) * 0.3 - 0.1  # ball x (RollBall-v1 ranges)
         s[:, 1] = r() * 0.2 + 0.5  # ball y
         s[:, 2] = (r() * 2 - 1) * 0.3 - 0.1  # goal x
-        s[:, 3] = r() * 0.3 - 0.6  # goal y in [-0.6, -0.3]: 0.8-1.3 m from the ball
+        s[:, 3] = r() * (GOAL_Y_HI - self.goal_y_lo) + self.goal_y_lo  # default [-0.6, -0.3]: 0.8-1.3 m from the ball
         s[:, 4:13] = torch.randn(b, 9, device=dev, generator=g) * self.robot_init_qpos_noise
         return s
 

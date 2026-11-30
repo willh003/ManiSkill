@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ppo"))
 from run_logging import LOG_ROOT, RunDir  # noqa: E402
 
 from dyn_env import EVAL_SEED, MultiAttemptDynEnv, sample_u  # noqa: E402
+from mani_skill.envs.tasks.tabletop.roll_ball_dyn import GOAL_Y_LO  # noqa: E402
 from models import TFEnc, mlp  # noqa: E402
 
 
@@ -87,7 +88,7 @@ class DynAgent(nn.Module):
 def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--agent", choices=["privileged", "markov", "icl"], default="icl")
-    p.add_argument("--train_region", choices=["wide", "narrow"], default="wide")
+    p.add_argument("--train_region", choices=["wide", "narrow", "win_train"], default="wide")
     p.add_argument("--K", type=int, default=None, help="attempts (default 1 privileged, 5 otherwise)")
     p.add_argument("--T_att", type=int, default=100)
     p.add_argument("--num_envs", type=int, default=1024)
@@ -117,6 +118,10 @@ def parse():
                    help="training episodes always run all K attempts: a success pays its bonus, then the start state is "
                         "restored (token written) like a failure; done only after attempt K. Periodic/final evals in "
                         "ppo_dyn keep the standard mode (use eval_perf_dyn.py for perf@k)")
+    p.add_argument("--train_goal_y_lo", type=float, default=None,
+                   help="training only: sample goal y in [this, -0.3] instead of [-0.6, -0.3] (farther goals need harder "
+                        "strikes, so the train u range covers the release speeds the test u range needs); evals keep "
+                        "the default goals")
     p.add_argument("--eval_every", type=int, default=100)
     p.add_argument("--eval_n", type=int, default=512)
     p.add_argument("--eval_regions", nargs="+", default=["val"])
@@ -204,6 +209,7 @@ def evaluate(agent, E, n, regions):
     E.set_precision(1.0)
     noise, E.u_obs_noise = E.u_obs_noise, 0.0  # evaluation always sees the clean u
     cont, E.continue_on_success = E.continue_on_success, False  # standard (stop at first success) eval
+    gylo, E.env.goal_y_lo = E.env.goal_y_lo, GOAL_Y_LO  # evaluation always uses the default goal range
     res = {}
     for reg in regions:
         g = torch.Generator(device=E.dev).manual_seed(EVAL_SEED[reg])
@@ -213,6 +219,7 @@ def evaluate(agent, E, n, regions):
         res[reg] = summarize({k: torch.cat([p[k] for p in parts]) for k in parts[0]}, E.K)
     E.u_obs_noise = noise
     E.continue_on_success = cont
+    E.env.goal_y_lo = gylo
     agent.train()
     return res
 
@@ -226,6 +233,8 @@ def main():
     E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed)
     E.u_obs_noise = args.u_obs_noise or 0.0
     E.continue_on_success = args.continue_on_success
+    if args.train_goal_y_lo is not None:
+        E.env.goal_y_lo = args.train_goal_y_lo
     dev = E.dev
     agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K, u_slot=not args.no_u_slot,
                      u_input=args.u_obs_noise is not None).to(dev)
@@ -421,7 +430,7 @@ def main():
     if it0 < n_iters:
         save("last.pt", n_iters)
         save("final.pt", n_iters)
-    regions = ["narrow", "wide", "val", "test"]
+    regions = ["win_train", "win_val", "win_test"] if args.train_region == "win_train" else ["narrow", "wide", "val", "test"]
     res = evaluate(agent, E, args.final_eval_n, regions)
     run.save_json("results.json", dict(name=args.name, task="rollball_dyn", agent=args.agent, train_region=args.train_region,
                                         K=args.K, T_att=args.T_att, seed=args.seed, steps=gstep, results=res))

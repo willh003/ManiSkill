@@ -20,14 +20,27 @@ import torch
 import mani_skill.envs  # noqa: F401  (registers RollBallDyn-v1)
 
 TD = 5
-# |u| ranges; u = sign * U(lo, hi)
-REGIONS = {"narrow": (0.0, 0.25), "wide": (0.0, 0.7), "val": (0.7, 0.8), "test": (0.8, 1.0)}
-EVAL_SEED = {"narrow": 11, "wide": 12, "val": 13, "test": 14}
+# |u| ranges; u = sign * U(lo, hi), or uniform over a union of |u| windows (list of (lo, hi)).
+# Extrapolation split: train narrow/wide, val 0.7-0.8, test 0.8-1.0 (test needs stronger strikes than any train u).
+# Interpolation split (win_*): train on windows spanning the whole range, val / test in the gaps between them, so every
+# test u lies between train u's (the strike speeds it needs were all practised in training).
+REGIONS = {"narrow": (0.0, 0.25), "wide": (0.0, 0.7), "val": (0.7, 0.8), "test": (0.8, 1.0),
+           "win_train": [(0.0, 0.25), (0.4, 0.6), (0.75, 1.0)], "win_val": (0.25, 0.4), "win_test": (0.6, 0.75)}
+EVAL_SEED = {"narrow": 11, "wide": 12, "val": 13, "test": 14, "win_train": 21, "win_val": 22, "win_test": 23}
 
 
 def sample_u(region, m, device, g=None):
-    lo, hi = REGIONS[region]
-    mag = lo + (hi - lo) * torch.rand(m, device=device, generator=g)
+    r = REGIONS[region]
+    if isinstance(r, list):  # union of windows, uniform in |u|
+        lo = torch.tensor([a for a, _ in r], device=device)
+        w = torch.tensor([b - a for a, b in r], device=device)
+        x = w.sum() * torch.rand(m, device=device, generator=g)
+        cw = torch.cumsum(w, 0)
+        i = torch.searchsorted(cw, x, right=True).clamp(max=len(r) - 1)
+        mag = lo[i] + x - (cw[i] - w[i])
+    else:
+        lo, hi = r
+        mag = lo + (hi - lo) * torch.rand(m, device=device, generator=g)
     sign = torch.where(torch.rand(m, device=device, generator=g) < 0.5, -1.0, 1.0)
     return sign * mag
 
