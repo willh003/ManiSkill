@@ -1,11 +1,13 @@
 """RollBallDyn (hidden rolling deceleration): ICL vs Markov, trained on a wide vs narrow range of u.
 
-Reads logs/runs/dyn-rollball-{icl,markov}-{wide,narrow}-s*/results.json and the u-aware reference
-dyn-rollball-privileged-{wide,narrow}-s0 (K=1, true u given; drawn as a dashed horizontal line).
-Row 1: success within k attempts per u region (narrow |u|<=.25, wide |u|<=.7, val .7-.8, test .8-1).
-Row 2: final ball-goal distance of attempt k (attempts that happened; lower is better).
+--metric perf (default): reads <run>/perf.json (eval_perf_dyn.py; every episode runs all K attempts).
+  Row 1: perf@k = success rate of attempt k itself. Row 2: final ball-goal distance of attempt k (all episodes).
+--metric pass: reads <run>/results.json (training-time final eval; episode stops at the first success).
+  Row 1: pass@k = success within k attempts. Row 2: distance of attempt k over attempts that happened.
+u-aware reference dyn-rollball-privileged-{wide,narrow}-s0 (K=1, true u given) is a dashed horizontal line.
+Regions: narrow |u|<=.25, wide |u|<=.7, val .7-.8, test .8-1.
 Seed means, min-max band. Colors: ICL blue (wide dark, narrow light), Markov grey (wide light, narrow dark), u-aware pink.
-Usage: python plot_dyn.py [--out logs/plots/dyn_rollball.png]
+Usage: python plot_dyn.py [--metric perf|pass] [--out PATH]
 """
 import argparse
 import glob
@@ -36,11 +38,11 @@ STYLE = {
 }
 
 
-def load():
+def load(fname):
     runs = {}
     for k in STYLE:
         # exact seed dirs only (skips superseded *-v0 runs from before the release-detection fix)
-        fs = sorted(f for f in glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{k}-s*" / "results.json"))
+        fs = sorted(f for f in glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{k}-s*" / fname))
                     if Path(f).parent.name.rsplit("-s", 1)[1].isdigit())
         if fs:
             runs[k] = [json.load(open(f))["results"] for f in fs]
@@ -49,10 +51,13 @@ def load():
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--out", default=str(LOG_ROOT / "plots" / "dyn_rollball.png"))
+    p.add_argument("--metric", choices=["perf", "pass"], default="perf")
+    p.add_argument("--out", default=None)
     a = p.parse_args()
+    a.out = a.out or str(LOG_ROOT / "plots" / ("dyn_rollball_perf.png" if a.metric == "perf" else "dyn_rollball.png"))
+    key = "perf_at_k" if a.metric == "perf" else "success_within"
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
-    runs = load()
+    runs = load("perf.json" if a.metric == "perf" else "results.json")
     fig, axs = plt.subplots(2, len(REG), figsize=(3.4 * len(REG), 6.2), squeeze=False)
     summary = {}
     for j, reg in enumerate(REG):
@@ -60,7 +65,7 @@ def main():
             rs = [r[reg] for r in runs.get(k, []) if reg in r]
             if not rs:
                 continue
-            w = np.array([r["success_within"] for r in rs])
+            w = np.array([r[key] for r in rs])
             dk = np.array([r["dist_by_attempt"] for r in rs], dtype=float)
             lab_ = f"{lab} (n={len(rs)})" if j == 0 else None
             if k.startswith("privileged"):  # K = 1 reference
@@ -73,7 +78,7 @@ def main():
             if len(w) > 1:
                 axs[0, j].fill_between(x, w.min(0), w.max(0), color=col, alpha=0.12, lw=0)
             axs[1, j].plot(x, np.nanmean(dk, 0), marker="o", ms=3, color=col, ls=ls)
-            summary[f"{reg}/{k}"] = dict(n=len(rs), first=float(m[0]), within_K=float(m[-1]),
+            summary[f"{reg}/{k}"] = dict(n=len(rs), **{key: [float(v) for v in m]},
                                          dist_by_attempt=[float(v) for v in np.nanmean(dk, 0)])
         axs[0, j].set_title(TITLE[reg])
         axs[0, j].set_ylim(0, 1.02)
@@ -81,7 +86,7 @@ def main():
         axs[1, j].set_ylim(bottom=0)
         for i in range(2):
             axs[i, j].grid(alpha=0.3)
-    axs[0, 0].set_ylabel("success within k attempts")
+    axs[0, 0].set_ylabel("perf@k: success rate of attempt k" if a.metric == "perf" else "pass@k: success within k attempts")
     axs[1, 0].set_ylabel("final ball-goal distance (m)\nof attempt k")
     fig.legend(loc="lower center", ncol=3, fontsize=8, frameon=False)
     fig.tight_layout(rect=(0, 0.09, 1, 1))
