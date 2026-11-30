@@ -37,3 +37,4 @@ To run on klone from the local machine (push, sbatch, status, pull), see docs/cl
   5. When finished: update status to "done" or "failed" plus summary.
   Optional: experiments/<exp-id> {name, hypothesis, tags, notes}; agents/<name> {name, host, task, status, heartbeat}.
 - Launch long jobs detached (`setsid nohup ... &`) so they survive the session ending; background tasks started from the session can be killed when it ends.
+- **Multi-attempt results: always plot perf@k, not pass@k.** perf@k = success rate of attempt k itself, with every episode forced to run all K attempts (see `examples/baselines/icl/eval_perf_dyn.py`). Plot pass@k (success within k) only when explicitly asked.
