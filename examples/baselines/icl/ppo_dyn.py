@@ -37,16 +37,17 @@ def ramp(step, r):
 
 
 class DynAgent(nn.Module):
-    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5):
+    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5, u_slot=True):
         super().__init__()
-        self.agent, self.K = agent, K
+        self.agent, self.K, self.u_slot = agent, K, u_slot
         if agent == "icl":
             self.hist = TFEnc(td, K)
             self.feat_dim = self.hist.out + 1
             self.theta_head = mlp(self.feat_dim, 1, n=2, out_std=0.01)
         else:
             self.feat_dim = 0
-        self.motor = mlp(obs_dim + 2 + self.feat_dim, act_dim, out_std=0.01 * np.sqrt(2))
+        # u_slot=False: no theta input at all (motor sees [obs, t, feat]); theta_head becomes a detached probe
+        self.motor = mlp(obs_dim + (2 if u_slot else 1) + self.feat_dim, act_dim, out_std=0.01 * np.sqrt(2))
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
         self.critic = mlp(obs_dim + 1 + 2 + K * td, 1, out_std=1.0)
 
@@ -60,6 +61,13 @@ class DynAgent(nn.Module):
         """Returns (action mean, u_hat or None)."""
         if self.agent == "privileged":
             return self.motor(torch.cat([obs, u[:, None], tfrac[:, None]], -1)), None
+        if not self.u_slot:
+            assert self.agent != "privileged"
+            if self.agent == "markov":
+                return self.motor(torch.cat([obs, tfrac[:, None]], -1)), None
+            f = self.feat(tok, k)
+            uh = self.theta_head(f.detach()).squeeze(-1)  # probe only: never reaches the policy
+            return self.motor(torch.cat([obs, tfrac[:, None], f], -1)), uh
         if self.agent == "markov":
             return self.motor(torch.cat([obs, torch.zeros_like(tfrac)[:, None], tfrac[:, None]], -1)), None
         f = self.feat(tok, k)
@@ -96,6 +104,9 @@ def parse():
     p.add_argument("--critic_warmup_iters", type=int, default=0)
     p.add_argument("--init_from", default=None, help="checkpoint of an earlier run (train region only)")
     p.add_argument("--aux_theta", type=float, default=1.0, help="icl: weight of MSE(u_hat, u)")
+    p.add_argument("--no_u_slot", action="store_true",
+                   help="markov/icl: the policy has no theta input (no privileged structure); icl's theta_head is a "
+                        "detached probe trained by --aux_theta, in its own optimizer group")
     p.add_argument("--eval_every", type=int, default=100)
     p.add_argument("--eval_n", type=int, default=512)
     p.add_argument("--eval_regions", nargs="+", default=["val"])
@@ -200,7 +211,7 @@ def main():
     run = RunDir(out, args)
     E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed)
     dev = E.dev
-    agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K).to(dev)
+    agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K, u_slot=not args.no_u_slot).to(dev)
     if args.init_from:
         sd = torch.load(args.init_from, map_location=dev)
         sa = sd.get("args", {})
@@ -227,9 +238,14 @@ def main():
         agent.load_state_dict(own)
         print(f"init_from: copied {len(cp)}, partial {part}, skipped {[k for k in sd['agent'] if k not in cp + part]}")
     critic_p = list(agent.critic.parameters())
-    actor_p = [p_ for n_, p_ in agent.named_parameters() if not n_.startswith("critic.")]
+    probe = args.no_u_slot and args.agent == "icl"
+    actor_p = [p_ for n_, p_ in agent.named_parameters()
+               if not n_.startswith("critic.") and not (probe and n_.startswith("theta_head."))]
+    groups = [dict(params=critic_p), dict(params=actor_p)]
+    if probe:
+        groups.append(dict(params=list(agent.theta_head.parameters())))
     # separate groups so the gradient norm is clipped per group: critic gradients must not shrink the actor's
-    opt = torch.optim.Adam([dict(params=critic_p), dict(params=actor_p)], lr=args.lr, eps=1e-5)
+    opt = torch.optim.Adam(groups, lr=args.lr, eps=1e-5)
 
     T, n = args.num_steps, args.num_envs
     n_iters = args.total_timesteps // (T * n)

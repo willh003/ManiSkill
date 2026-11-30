@@ -27,6 +27,8 @@ STYLE = {
     "icl-wide": ("#124690", "-", "ICL, trained on wide u"),
     "icl-narrow": ("#7fa3d9", "-", "ICL, trained on narrow u"),
     "icl-noaux-wide": ("#B84A0A", "-", "ICL, wide u, no supervised u loss (aux_theta 0)"),
+    "icl-nou-wide": ("#0E7A51", "-", "ICL, wide u, no u input anywhere in the policy (from scratch Markov)"),
+    "markov-nou-wide": ("#cccccc", ":", "Markov, wide u, no u input (from scratch)"),
     "markov-wide": ("#a6a6a6", "-", "Markov, trained on wide u"),
     "markov-narrow": ("#4d4d4d", "-", "Markov, trained on narrow u"),
     "privileged-wide": ("#E97BA4", "--", "u-aware (true u given), trained on wide u"),
