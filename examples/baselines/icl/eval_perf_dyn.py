@@ -1,0 +1,83 @@
+"""perf@k on RollBallDyn: success rate of attempt k itself, with every episode forced to run all K attempts.
+
+A success also ends only the attempt (dyn_env continue_on_success): the start state is restored, a token is written
+(final ball-goal offset ~ inside the disc), and the next attempt follows. pass@k (success within k, the training
+metric) is recomputed from the same rollouts.
+Same eval draws (u, start) as ppo_dyn's final eval (EVAL_SEED per region). Writes <run>/perf.json.
+Usage: python eval_perf_dyn.py RUN_DIR [RUN_DIR ...] [--n 2048] [--num_envs 1024]
+"""
+import argparse
+import json
+from pathlib import Path
+
+import torch
+
+from dyn_env import EVAL_SEED, MultiAttemptDynEnv, sample_u
+from ppo_dyn import DynAgent
+
+
+@torch.no_grad()
+def rollout(agent, E, u, start):
+    m, K = len(u), E.K
+    idx = torch.arange(m, device=E.dev)
+    E.active[:] = False
+    E.begin(idx, u, start)
+    E.active[m:] = False
+    succ_k = torch.zeros(E.n, K, device=E.dev)
+    dist_k = torch.full((E.n, K), float("nan"), device=E.dev)
+    for _ in range(K * E.T_att + 1):
+        live = E.active.clone()
+        mean, _ = agent.mean(E.obs, E.t_frac(), E.u, E.tok, E.k)
+        a = agent.dist(mean).sample()
+        k0 = E.k.clone()
+        o = E.step(a)
+        ei = (live & o["ended"]).nonzero().squeeze(1)
+        dist_k[ei, k0[ei]] = o["dist"][ei]
+        si = (live & o["success"]).nonzero().squeeze(1)
+        succ_k[si, k0[si]] = 1.0
+        if not E.active.any():
+            break
+    return succ_k[:m], dist_k[:m]
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("runs", nargs="+")
+    p.add_argument("--n", type=int, default=2048)
+    p.add_argument("--num_envs", type=int, default=1024)
+    p.add_argument("--regions", nargs="+", default=["narrow", "wide", "val", "test"])
+    a = p.parse_args()
+    E = None
+    for run in a.runs:
+        run = Path(run)
+        sd = torch.load(run / "checkpoints" / "final.pt", map_location="cuda")
+        ra = sd["args"]
+        K = ra["K"]
+        if E is None or E.K != K:
+            if E is not None:
+                E.env.close()
+            E = MultiAttemptDynEnv(a.num_envs, K, ra["T_att"], ra["gamma"], seed=0)
+            E.continue_on_success = True
+            E.set_precision(1.0)
+        agent = DynAgent(ra["agent"], E.obs_dim, E.act_dim, E.TD, K, u_slot=not ra.get("no_u_slot", False)).to(E.dev)
+        agent.load_state_dict(sd["agent"])
+        agent.eval()
+        torch.manual_seed(0)
+        out = {}
+        for reg in a.regions:
+            g = torch.Generator(device=E.dev).manual_seed(EVAL_SEED[reg])
+            u_all = sample_u(reg, a.n, E.dev, g)
+            st_all = E.env.sample_start(a.n, g)
+            parts = [rollout(agent, E, u_all[i:i + E.n], st_all[i:i + E.n]) for i in range(0, a.n, E.n)]
+            s = torch.cat([q[0] for q in parts])
+            d = torch.cat([q[1] for q in parts])
+            first = torch.where(s.any(1), s.argmax(1).float() + 1, torch.full_like(s[:, 0], K + 1.0))
+            out[reg] = dict(perf_at_k=s.mean(0).tolist(), pass_at_k=[(first <= k).float().mean().item() for k in range(1, K + 1)],
+                            dist_by_attempt=torch.nanmean(d, 0).tolist())
+            print(f"{run.name} {reg}: perf@k {[round(x, 3) for x in out[reg]['perf_at_k']]} "
+                  f"pass@k {[round(x, 3) for x in out[reg]['pass_at_k']]}", flush=True)
+        json.dump(dict(n=a.n, results=out), open(run / "perf.json", "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

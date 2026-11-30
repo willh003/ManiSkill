@@ -51,6 +51,9 @@ class MultiAttemptDynEnv:
         self.tok = torch.zeros(n, K, TD, device=dev)
         self.phi = torch.zeros(n, device=dev)
         self.active = torch.ones(n, dtype=torch.bool, device=dev)
+        # eval only (perf@k): a success also ends just the attempt (restore, k += 1, token written); the episode
+        # always runs K attempts. Never used in training.
+        self.continue_on_success = False
 
     # ------------------------------------------------------------------ episodes
     def _reset_envs(self, idx, new, start=None):
@@ -89,16 +92,17 @@ class MultiAttemptDynEnv:
         timeout = ~info["success"] & ~info["miss"] & (self.t >= self.T_att)
         fail = self.active & ~success & (info["miss"] | timeout)
         ended = success | fail
+        nxt = ended if self.continue_on_success else fail  # attempt ends without ending the episode
         fb = e.feedback()
         dist = info["dist"]
         tok = torch.cat([fb, info["off_table"].float()[:, None], timeout.float()[:, None]], 1)
         k_before = self.k.clone()
-        fi = fail.nonzero().squeeze(1)
+        fi = nxt.nonzero().squeeze(1)
         slot = self.k.clamp(max=self.K - 1)
         self.tok[fi, slot[fi]] = tok[fi]
-        self.k += fail.long()
-        done = success | (fail & (self.k >= self.K))
-        restore = fail & ~done
+        self.k += nxt.long()
+        done = (nxt & (self.k >= self.K)) if self.continue_on_success else success | (fail & (self.k >= self.K))
+        restore = nxt & ~done
         r_shape = -self.phi.clone()
         reward = success.float()
         self.phi = e.potential(info)
