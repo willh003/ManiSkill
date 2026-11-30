@@ -68,6 +68,22 @@ Plot: `logs/plots/dyn_rollball.png`, with the numbers in `logs/plots/dyn_rollbal
   - This mirrors the clean-trained arm of the FMNIST study: in-context search transfers only to held-out values within about 0.1–0.3 of the training region.
 - **Weakness on the first attempt.** ICL-wide gets 0.38 at k=1 on the narrow region, against 0.59 for Markov-narrow. It spends its first attempt probing rather than striking for the middle of the u range.
 
+## Ablation: no supervised u loss (`--aux_theta 0`, 3 seeds, 2026-11-30)
+- **Setup.** Same as ICL trained on the wide range (same Markov warm starts, 30M steps) except the auxiliary MSE(û, u) loss is turned off.
+  - û still feeds the motor slot that the u-aware policy used for the true u. It is trained only by PPO gradients.
+  - The critic still sees the true u.
+  - Runs: `dyn-rollball-icl-noaux-wide-s{0,1,2}`, plotted in orange.
+- **Results, success within 5 attempts:**
+
+  | | val | test |
+  |---|---|---|
+  | no supervised loss | 0.75 (0.72–0.80) | 0.53 (0.46–0.62) |
+  | with supervised loss | 0.74 | 0.46 |
+
+  The no-loss arm also has a better first attempt in the narrow range: 0.51 vs 0.38.
+- **The search comes from RL, not from the supervised loss.**
+- **û still tracks u.** The û error after one attempt is 0.37–0.47 on val, against 0.75 when û is 0 (and 0.15 with the loss). The u-slot weights from the warm start give û a meaning, so RL pushes it toward u on its own. It just does not need to be accurate.
+
 ## Artifacts
 - Runs: `logs/runs/dyn-rollball-{privileged,markov,icl}-{wide,narrow}-s*` (`results.json`, `checkpoints/final.pt`).
 - Chain script: the session scratchpad `dyn_chain.sh`. It is the same as submitting the commands listed in the implementation doc.
