@@ -37,9 +37,10 @@ def ramp(step, r):
 
 
 class DynAgent(nn.Module):
-    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5, u_slot=True):
+    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5, u_slot=True, u_input=False):
         super().__init__()
-        self.agent, self.K, self.u_slot = agent, K, u_slot
+        self.agent, self.K, self.u_slot, self.u_input = agent, K, u_slot, u_input
+        assert not u_input or (agent == "icl" and not u_slot)
         if agent == "icl":
             self.hist = TFEnc(td, K)
             self.feat_dim = self.hist.out + 1
@@ -47,7 +48,8 @@ class DynAgent(nn.Module):
         else:
             self.feat_dim = 0
         # u_slot=False: no theta input at all (motor sees [obs, t, feat]); theta_head becomes a detached probe
-        self.motor = mlp(obs_dim + (2 if u_slot else 1) + self.feat_dim, act_dim, out_std=0.01 * np.sqrt(2))
+        # u_input (icl, no u slot): an observed (noisy in training) u appended as the LAST motor input
+        self.motor = mlp(obs_dim + (2 if u_slot else 1) + self.feat_dim + int(u_input), act_dim, out_std=0.01 * np.sqrt(2))
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
         self.critic = mlp(obs_dim + 1 + 2 + K * td, 1, out_std=1.0)
 
@@ -67,7 +69,8 @@ class DynAgent(nn.Module):
                 return self.motor(torch.cat([obs, tfrac[:, None]], -1)), None
             f = self.feat(tok, k)
             uh = self.theta_head(f.detach()).squeeze(-1)  # probe only: never reaches the policy
-            return self.motor(torch.cat([obs, tfrac[:, None], f], -1)), uh
+            x = [obs, tfrac[:, None], f] + ([u[:, None]] if self.u_input else [])
+            return self.motor(torch.cat(x, -1)), uh
         if self.agent == "markov":
             return self.motor(torch.cat([obs, torch.zeros_like(tfrac)[:, None], tfrac[:, None]], -1)), None
         f = self.feat(tok, k)
@@ -107,6 +110,9 @@ def parse():
     p.add_argument("--no_u_slot", action="store_true",
                    help="markov/icl: the policy has no theta input (no privileged structure); icl's theta_head is a "
                         "detached probe trained by --aux_theta, in its own optimizer group")
+    p.add_argument("--u_obs_noise", type=float, default=None,
+                   help="icl --no_u_slot only: also give the policy an observed u = u + sigma*N(0,1), sigma ~ U(0, this) "
+                        "per episode in training; evaluation always uses the clean u")
     p.add_argument("--eval_every", type=int, default=100)
     p.add_argument("--eval_n", type=int, default=512)
     p.add_argument("--eval_regions", nargs="+", default=["val"])
@@ -124,7 +130,7 @@ def parse():
 
 @torch.no_grad()
 def act(agent, E, deterministic=False):
-    mean, _ = agent.mean(E.obs, E.t_frac(), E.u, E.tok, E.k)
+    mean, _ = agent.mean(E.obs, E.t_frac(), E.u_obs, E.tok, E.k)
     if deterministic:
         return mean, None
     d = agent.dist(mean)
@@ -150,7 +156,7 @@ def rollout_eval(agent, E, u, start):
     n_off = torch.zeros(E.n, device=E.dev)
     for _ in range(K * E.T_att + 1):
         live = E.active.clone()
-        mean, uh = agent.mean(E.obs, E.t_frac(), E.u, E.tok, E.k)
+        mean, uh = agent.mean(E.obs, E.t_frac(), E.u_obs, E.tok, E.k)
         if uh is not None:
             st = live & (E.t == 0)
             kk = E.k.clamp(max=K - 1)
@@ -192,6 +198,7 @@ def summarize(r, K):
 def evaluate(agent, E, n, regions):
     agent.eval()
     E.set_precision(1.0)
+    noise, E.u_obs_noise = E.u_obs_noise, 0.0  # evaluation always sees the clean u
     res = {}
     for reg in regions:
         g = torch.Generator(device=E.dev).manual_seed(EVAL_SEED[reg])
@@ -199,6 +206,7 @@ def evaluate(agent, E, n, regions):
         st_all = E.env.sample_start(n, g)
         parts = [rollout_eval(agent, E, u_all[i:i + E.n], st_all[i:i + E.n]) for i in range(0, n, E.n)]
         res[reg] = summarize({k: torch.cat([p[k] for p in parts]) for k in parts[0]}, E.K)
+    E.u_obs_noise = noise
     agent.train()
     return res
 
@@ -210,8 +218,10 @@ def main():
     out = str(LOG_ROOT / "runs" / args.name)
     run = RunDir(out, args)
     E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed)
+    E.u_obs_noise = args.u_obs_noise or 0.0
     dev = E.dev
-    agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K, u_slot=not args.no_u_slot).to(dev)
+    agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K, u_slot=not args.no_u_slot,
+                     u_input=args.u_obs_noise is not None).to(dev)
     if args.init_from:
         sd = torch.load(args.init_from, map_location=dev)
         sa = sd.get("args", {})
@@ -269,6 +279,7 @@ def main():
 
     z = lambda *s, dt=torch.float: torch.zeros(T, n, *s, dtype=dt, device=dev)
     b_obs, b_u, b_tok, b_k, b_t = z(E.obs_dim), z(), z(args.K, E.TD), z(dt=torch.long), z()
+    b_uo = z()
     b_a, b_logp, b_r, b_done, b_v = z(E.act_dim), z(), z(), z(), z()
 
     def prec(step):
@@ -288,6 +299,7 @@ def main():
         agent.eval()
         for s in range(T):
             b_obs[s], b_u[s], b_tok[s], b_k[s], b_t[s] = E.obs, E.u, E.tok, E.k, E.t_frac()
+            b_uo[s] = E.u_obs
             a, logp = act(agent, E)
             with torch.no_grad():
                 b_v[s] = agent.value(E.obs, E.u, E.t_frac(), E.k_frac(), E.tok)
@@ -328,6 +340,7 @@ def main():
         mb = B // args.num_minibatches
         fl = lambda x: x.reshape(B, *x.shape[2:])
         f_obs, f_u, f_tok, f_k, f_t = fl(b_obs), fl(b_u), fl(b_tok), fl(b_k), fl(b_t)
+        f_uo = fl(b_uo)
         f_a, f_lp, f_adv, f_ret = fl(b_a), fl(b_logp), fl(adv), fl(ret)
         adv_n = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
         warm = it < args.critic_warmup_iters
@@ -339,7 +352,7 @@ def main():
                 j = perm[i0:i0 + mb]
                 loss = torch.zeros((), device=dev)
                 if not warm:
-                    mean, uh = agent.mean(f_obs[j], f_t[j], f_u[j], f_tok[j], f_k[j])
+                    mean, uh = agent.mean(f_obs[j], f_t[j], f_uo[j], f_tok[j], f_k[j])
                     logratio = agent.dist(mean).log_prob(f_a[j]).sum(1) - f_lp[j]
                     ratio = logratio.exp()
                     with torch.no_grad():

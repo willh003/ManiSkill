@@ -28,10 +28,12 @@ TITLE = {"narrow": "|u| ≤ 0.25", "wide": "|u| ≤ 0.7 (train)", "val": "val: 0
 # default view: the wide-trained, no-u-input arms (+ u-aware oracle); --all shows every arm (ALL_STYLE)
 MAIN_STYLE = {
     "icl-nou-wide": ("#124690", "-", "ICL (no u input), trained on |u| ≤ 0.7"),
+    "icl-uobs-wide": ("#B84A0A", "-", "ICL + u input (noisy in training, clean at eval), trained on |u| ≤ 0.7"),
     "markov-nou-wide": ("#a6a6a6", "-", "Markov (no u input), trained on |u| ≤ 0.7"),
     "privileged-wide": ("#E97BA4", "--", "u-aware oracle (true u given, 1 attempt), trained on |u| ≤ 0.7"),
 }
 ALL_STYLE = {
+    "icl-uobs-wide": ("#892B5D", "-", "ICL + u input (noisy in training, clean at eval)"),
     "icl-wide": ("#124690", "-", "ICL, trained on wide u"),
     "icl-narrow": ("#7fa3d9", "-", "ICL, trained on narrow u"),
     "icl-noaux-wide": ("#B84A0A", "-", "ICL, wide u, no supervised u loss (aux_theta 0)"),

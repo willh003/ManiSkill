@@ -27,7 +27,7 @@ def rollout(agent, E, u, start):
     dist_k = torch.full((E.n, K), float("nan"), device=E.dev)
     for _ in range(K * E.T_att + 1):
         live = E.active.clone()
-        mean, _ = agent.mean(E.obs, E.t_frac(), E.u, E.tok, E.k)
+        mean, _ = agent.mean(E.obs, E.t_frac(), E.u_obs, E.tok, E.k)  # u_obs == u (noise 0)
         a = agent.dist(mean).sample()
         k0 = E.k.clone()
         o = E.step(a)
@@ -59,7 +59,8 @@ def main():
             E = MultiAttemptDynEnv(a.num_envs, K, ra["T_att"], ra["gamma"], seed=0)
             E.continue_on_success = True
             E.set_precision(1.0)
-        agent = DynAgent(ra["agent"], E.obs_dim, E.act_dim, E.TD, K, u_slot=not ra.get("no_u_slot", False)).to(E.dev)
+        agent = DynAgent(ra["agent"], E.obs_dim, E.act_dim, E.TD, K, u_slot=not ra.get("no_u_slot", False),
+                         u_input=ra.get("u_obs_noise") is not None).to(E.dev)
         agent.load_state_dict(sd["agent"])
         agent.eval()
         torch.manual_seed(0)

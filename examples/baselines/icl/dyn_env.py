@@ -54,6 +54,9 @@ class MultiAttemptDynEnv:
         # eval only (perf@k): a success also ends just the attempt (restore, k += 1, token written); the episode
         # always runs K attempts. Never used in training.
         self.continue_on_success = False
+        # observed damping u_obs = u + sigma * N(0,1), sigma ~ U(0, u_obs_noise) drawn once per episode (0 = clean, eval)
+        self.u_obs_noise = 0.0
+        self.u_obs = torch.zeros(n, device=dev)
 
     # ------------------------------------------------------------------ episodes
     def _reset_envs(self, idx, new, start=None):
@@ -70,8 +73,14 @@ class MultiAttemptDynEnv:
         self.obs = obs
         self.phi[idx] = e.potential(e.evaluate())[idx]
 
+    def _set_u_obs(self, idx):
+        m = len(idx)
+        sig = self.u_obs_noise * torch.rand(m, device=self.dev)
+        self.u_obs[idx] = self.u[idx] + sig * torch.randn(m, device=self.dev)
+
     def begin(self, idx, u, start=None):
         self.u[idx] = u
+        self._set_u_obs(idx)
         self.t[idx] = 0
         self.k[idx] = 0
         self.tok[idx] = 0
@@ -113,6 +122,7 @@ class MultiAttemptDynEnv:
             didx = done.nonzero().squeeze(1)
             if len(didx):
                 self.u[didx] = sample_u(train_region, len(didx), self.dev)
+                self._set_u_obs(didx)
                 self.t[didx] = 0
                 self.k[didx] = 0
                 self.tok[didx] = 0
