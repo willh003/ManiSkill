@@ -145,6 +145,22 @@ Focus is now on the wide-trained arms with no u input. The other arms are ablati
 - **Attempts 2+ combine the input with feedback.** Seed 1 is above the u-aware oracle on held-out u: 0.71 vs 0.50 on val, 0.58 vs 0.40 on test.
 - **Seed 1 declines on the last attempts** (val 0.71 → 0.63, test 0.58 → 0.48). This is likely the never-trained post-success tokens: in training, a success ends the episode. The continue-on-success training (`icl-cont-wide`) addresses this.
 
+## ICL trained with continue-on-success (`--continue_on_success`, 3 seeds, 2026-11-30)
+- **Setup.**
+  - The same as ICL-nou (no u slot, no u input, warm-started from `markov-nou-wide-s{s}`, 30M steps, lr 1e-4).
+  - Every training episode runs all K = 5 attempts: a success pays its +1/(1−γ) and the attempt is restored.
+  - Runs: `dyn-rollball-icl-cont-wide-s*`, plotted in green. Tillicum jobs 543044–543046.
+- **perf@k is the same as ICL-nou.**
+
+  | | val, attempts 2–5 | test, attempts 2–5 |
+  |---|---|---|
+  | seed 1, cont / nou | 0.51–0.57 / 0.57–0.60 | 0.37–0.44 / 0.39–0.46 |
+  | seed 2, cont / nou | 0.54–0.58 / 0.58–0.60 | 0.42–0.46 / 0.44–0.47 |
+
+  Seed 0 is weak in both arms, at about 0.25 on val.
+- **No late-attempt decline in either arm.** ICL-nou never declined; only the uobs seed 1 did. So continue-on-success training is not needed when the policy has no u input.
+- **Training tokens didn't change anything.** Post-success tokens in training change neither the precision of attempts 2+ nor attempt 1. Attempt 1 is a blind strike in both arms.
+
 ## Speed cap check (2026-11-30)
 - **Policy strike.** The u-aware policy releases the ball at most about 0.98 m/s toward the goal. Feeding it u > 1 makes the strike collapse (0.54 m/s at u = 1.5).
 - **Physical capability.** CEM over open-loop actions, started from that strike, reaches 1.33 m/s and was still improving.
