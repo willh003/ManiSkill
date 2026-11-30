@@ -84,6 +84,25 @@ Plot: `logs/plots/dyn_rollball.png`, with the numbers in `logs/plots/dyn_rollbal
 - **The search comes from RL, not from the supervised loss.**
 - **û still tracks u.** The û error after one attempt is 0.37–0.47 on val, against 0.75 when û is 0 (and 0.15 with the loss). The u-slot weights from the warm start give û a meaning, so RL pushes it toward u on its own. It just does not need to be accurate.
 
+## Ablation: no u input anywhere in the policy (`--no_u_slot`, 3 seeds, 2026-11-30)
+- **Setup.** The policy has no θ input at all.
+  - The motor sees [obs, t/T_att, transformer features] for ICL and [obs, t/T_att] for Markov.
+  - The chain has no u-aware stage: Markov is trained from scratch (60M steps, precision ramp 0→0.3), then ICL is warm-started from it (30M steps, lr 1e-4).
+  - `theta_head` is a probe on detached features with its own optimizer group, so it never affects the policy.
+  - The critic still sees u, during training only.
+  - Runs: `dyn-rollball-{markov,icl}-nou-wide-s{0,1,2}`. In the plot, ICL is green and Markov is dotted light grey.
+- **Results, success within 5 attempts:**
+
+  | | val | test |
+  |---|---|---|
+  | ICL, no u input | **0.73** (0.44 / 0.86 / 0.88) | **0.63** (0.39 / 0.72 / 0.76) |
+  | Markov from scratch, no u input | 0.19 | 0.11 |
+
+  - Seed 0 is weaker: its Markov warm start was also the weakest (0.41 on wide vs 0.63–0.69). Seeds 1 and 2 are the best ICL runs so far.
+- **No privileged structure is needed in the policy.** ICL without any u input matches the arms with a u slot on val and does better on test (0.63 vs 0.46–0.53).
+- **The search encodes u implicitly.** The detached probe reads u from the features with error about 0.15 on val after one attempt (seeds 1–2), close to the supervised arm, with no u signal reaching the policy.
+- **Markov from scratch generalizes better than Markov warm-started from the u-aware policy** (val 0.19 vs 0.04). It still has no adaptation: its distance is flat across attempts, so the gain is a more conservative average strike, not search.
+
 ## Artifacts
 - Runs: `logs/runs/dyn-rollball-{privileged,markov,icl}-{wide,narrow}-s*` (`results.json`, `checkpoints/final.pt`).
 - Chain script: the session scratchpad `dyn_chain.sh`. It is the same as submitting the commands listed in the implementation doc.
