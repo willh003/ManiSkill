@@ -282,18 +282,23 @@ Success rate (1 attempt, 2048 episodes per region), seed 0 / seed 1 (mean):
 reference oracle trained on everything (one-factor: `privileged-all-s{0,1}`, |u| in [0,1], launched 2026-12-01, Tillicum 548653-548654; two-factor: compall / comp2all).
 Oracle drop (train -> test): extrapolation -0.30, windows +0.01, winA +0.02, winB -0.06, decel×curve 0.4 -0.19 (reference -0.10), decel×curve 0.6 band .3 -0.22 (reference -0.09).
 
-## Blind policy + binary feedback, extrapolation split (launched 2026-12-01)
+## Ball hidden after release + binary feedback, extrapolation split (launched 2026-12-01)
 Motivation: in every earlier run the attempt token carried the exact final miss (ball - goal xy) and the release speed, so
 the damping can be read off almost exactly (stopping distance = v^2 / 2a): ICL can become the u-aware oracle instead of
 learning a reusable "hit harder / softer" operator. Now:
-- `--blind`: the policy sees robot state, tcp pose, goal, and the ball's INITIAL position only (no live ball pose/velocity).
-  Check: the ball does not move before it is struck (idle 100 steps: max 0.08 mm; oracle approach until contact: max
-  0.3 mm over 1024 episodes). Teleporting the ball leaves the blind observation unchanged (full obs changes by 0.40).
-  The critic (training only) still gets the live ball state (`cs_dim` 6) and u.
+- `--hide_ball`: the policy sees robot state, tcp pose, goal, and the ball's position/velocity (+ tcp->ball, ball->goal)
+  LIVE until the release; from the release on, the ball fields are frozen at their release-time values (it never sees
+  the ball roll). Checked: obs ball fields equal the live ball before release, and stay exactly constant while the ball
+  rolls ~0.9 m after it. The critic (training only) still gets the live ball state (`cs_dim` 6) and u.
+  (A first variant, `--blind` = initial ball position only, was launched and cancelled before producing results.)
+- Damping only acts after the release (checked 2026-12-01, `decel_check.py` in the session scratchpad): the decel hook
+  never changed an unreleased ball's velocity (0 of 1024 episodes), and pre-release divergence between identical-start
+  copies with decel 0.25 vs 1.0 matches a same-decel control (GPU contact noise: median 2.5e-2 vs 2.7e-2).
+  The ball does not move before it is struck: idle 100 steps max 0.08 mm; oracle approach to contact max 0.3 mm.
 - `--feedback binary`: token = [long, left, success, release speed, release angle, fell off, timed out]. long/left are
   relative to the initial-ball -> goal line; release speed/angle describe the strike itself (damping acts only after
   release). No metric miss distance.
 - Split: original extrapolation (train |u| <= .7, val .7-.8, test .8-1), default goals.
-- Runs (Tillicum): `privileged-blind-s{0,1}` (80M, reference), `markov-blind-s{0,1,2}` (no u, 60M, `--feedback binary`
-  so the critic input matches ICL's), then `icl-blind-s{s}` (continue on success, lr 1e-4, 100M, init from markov-blind)
-  auto-submitted by `logs/eval/chain_blind_icl.sh`. Code 633efb9.
+- Runs (Tillicum): `privileged-hide-s{0,1}` (80M, reference), `markov-hide-s{0,1,2}` (no u, 60M; same `--feedback binary`
+  so the critic input matches ICL's), then `icl-hide-s{s}` (continue on success, lr 1e-4, 100M, init from markov-hide)
+  auto-submitted by `logs/eval/chain_hide_icl.sh`. Code ea80981.
