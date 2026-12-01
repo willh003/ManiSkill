@@ -8,6 +8,9 @@ attempts of at most T_att control steps each.
   - after the K-th failed attempt the episode ends
 Token of a failed attempt (what the robot saw, no privileged info):
   [final ball xy - goal xy (2) | ball speed at release (1) | fell off the table (1) | timed out (1)]
+--feedback binary (with --blind): token = [long, left, success, release speed, release angle, fell off, timed out]
+  (dyn_env.TD_BINARY): which side of the goal the ball stopped on (0/1 each), whether it was a success, and the strike
+  itself; no metric distance, so the damping can only be bracketed by searching (harder / softer).
 Reward (training): as attempt_env.py: 1[success] (+ potential-based shaping); ppo_dyn --reward dense instead uses
 success/(1-gamma) + shaping * Phi'.
 
@@ -20,6 +23,7 @@ import torch
 import mani_skill.envs  # noqa: F401  (registers RollBallDyn-v1)
 
 TD = 5
+TD_BINARY = 7
 # |u| ranges; u = sign * U(lo, hi), or uniform over a union of |u| windows (list of (lo, hi)).
 # Extrapolation split: train narrow/wide, val 0.7-0.8, test 0.8-1.0 (test needs stronger strikes than any train u).
 # Interpolation split (win_*): train on windows spanning the whole range, val / test in the gaps between them, so every
@@ -74,12 +78,17 @@ def sample_u(region, m, device, g=None):
 
 
 class MultiAttemptDynEnv:
-    def __init__(self, num_envs, K, T_att=100, gamma=0.98, shaping=1.0, seed=0, sim_kwargs=None, hidden_dim=1):
+    def __init__(self, num_envs, K, T_att=100, gamma=0.98, shaping=1.0, seed=0, sim_kwargs=None, hidden_dim=1,
+                 blind=False, feedback="full"):
         self.K, self.gamma, self.shaping, self.T_att = K, gamma, shaping, T_att
         self.env = gym.make("RollBallDyn-v1", num_envs=num_envs, obs_mode="state", reward_mode="normalized_dense",
                             sim_backend="gpu", **(sim_kwargs or {})).unwrapped
         self.n, self.dev = num_envs, self.env.device
-        self.TD = TD
+        assert feedback in ("full", "binary")
+        self.blind, self.feedback = blind, feedback
+        self.env.blind = blind  # before the first reset below, so obs_dim is the blind one
+        self.TD = TD if feedback == "full" else TD_BINARY
+        self.cs_dim = 6 if blind else 0  # live ball state, given to the critic only
         self.act_dim = self.env.single_action_space.shape[0]
         self.act_low = torch.as_tensor(self.env.single_action_space.low, device=self.dev)
         self.act_high = torch.as_tensor(self.env.single_action_space.high, device=self.dev)
@@ -90,7 +99,7 @@ class MultiAttemptDynEnv:
         self.u = torch.zeros(us, device=dev)
         self.t = torch.zeros(n, dtype=torch.long, device=dev)
         self.k = torch.zeros(n, dtype=torch.long, device=dev)
-        self.tok = torch.zeros(n, K, TD, device=dev)
+        self.tok = torch.zeros(n, K, self.TD, device=dev)
         self.phi = torch.zeros(n, device=dev)
         self.active = torch.ones(n, dtype=torch.bool, device=dev)
         # eval only (perf@k): a success also ends just the attempt (restore, k += 1, token written); the episode
@@ -146,7 +155,12 @@ class MultiAttemptDynEnv:
         nxt = ended if self.continue_on_success else fail  # attempt ends without ending the episode
         fb = e.feedback()
         dist = info["dist"]
-        tok = torch.cat([fb, info["off_table"].float()[:, None], timeout.float()[:, None]], 1)
+        flags = torch.stack([info["off_table"].float(), timeout.float()], 1)
+        if self.feedback == "full":
+            tok = torch.cat([fb, flags], 1)
+        else:
+            bf = e.binary_feedback()
+            tok = torch.cat([bf[:, :2], success.float()[:, None], bf[:, 2:], flags], 1)
         k_before = self.k.clone()
         fi = nxt.nonzero().squeeze(1)
         slot = self.k.clamp(max=self.K - 1)
@@ -186,6 +200,9 @@ class MultiAttemptDynEnv:
     # ------------------------------------------------------------------ observations
     def priv(self):
         return self.u[:, None] if self.u.dim() == 1 else self.u
+
+    def critic_state(self):
+        return self.env.ball_state() if self.blind else None
 
     def t_frac(self):
         return self.t.float() / self.T_att

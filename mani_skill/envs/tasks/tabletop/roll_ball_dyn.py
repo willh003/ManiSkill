@@ -16,6 +16,13 @@ Miss (attempt over without success): the ball was released and has stopped outsi
 the gripper touched it again after the release (one strike per attempt: no dribbling, which would let the robot watch the
 ball slow down and correct within an attempt).
 
+Blind observation (self.blind = True; dyn_env / ppo_dyn --blind): the policy sees no live ball state. Observation =
+robot qpos/qvel, tcp pose, goal position, and the ball's INITIAL position (from the episode start; the ball does not move
+before it is struck: <= 0.3 mm over 1024 episodes), tcp -> initial ball, initial ball -> goal.
+binary_feedback(): end-of-attempt feedback with no metric information about where the ball stopped:
+[long (1 = stopped past the goal along the initial-ball -> goal line), left (1 = stopped left of that line),
+ release speed, release angle relative to that line] (the last two describe the strike itself, not the dynamics).
+
 Reset options (used by examples/baselines/icl/dyn_env.py to restore an episode's start exactly between attempts):
   env_idx, start (b, START_DIM) = [ball xy, goal xy, robot qpos noise (9)], start_mask (b,) bool, u (b,) float.
 After a reset, self.start_params[env_idx] holds the start that was used and self.u[env_idx] the dynamics.
@@ -50,6 +57,7 @@ class RollBallDynEnv(RollBallEnv):
         # ppo_dyn --train_goal_y_lo lowers it in training only (farther goals: harder strikes without new u)
         self.goal_y_lo = GOAL_Y_LO
         self.curve = CURVE
+        self.blind = False
         super().__init__(*args, **kwargs)
 
     def _load_scene(self, options: dict):
@@ -82,6 +90,7 @@ class RollBallDynEnv(RollBallEnv):
             self._moved = torch.zeros(n, dtype=torch.bool, device=dev)
             self._released = torch.zeros(n, dtype=torch.bool, device=dev)
             self.v_release = torch.zeros(n, device=dev)
+            self.a_release = torch.zeros(n, device=dev)
             self.reached_status = self.reached_status.to(dev)
 
     def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
@@ -127,6 +136,7 @@ class RollBallDynEnv(RollBallEnv):
         self._moved[env_idx] = False
         self._released[env_idx] = False
         self.v_release[env_idx] = 0.0
+        self.a_release[env_idx] = 0.0
 
     # ------------------------------------------------------------------ hidden dynamics
     def decel(self):
@@ -158,9 +168,18 @@ class RollBallDynEnv(RollBallEnv):
             if gpu:
                 self.scene.px.gpu_apply_rigid_dynamic_data()
 
+    def _line(self):
+        """Unit vector from the initial ball position to the goal (the straight shot)."""
+        e = self.goal_xy() - self.start_params[:, :2]
+        return e / torch.linalg.norm(e, dim=1, keepdim=True).clamp(min=1e-6)
+
     def _update_release(self, speed, gap):
         newly = ~self._released & (gap > CLEAR) & (speed > 0.05)
         self.v_release = torch.where(newly, speed, self.v_release)
+        if newly.any():
+            v, e = self.ball.linear_velocity[:, :2], self._line()
+            ang = torch.atan2(e[:, 0] * v[:, 1] - e[:, 1] * v[:, 0], (e * v).sum(1))
+            self.a_release = torch.where(newly, ang, self.a_release)
         self._released |= newly
         return newly
 
@@ -189,6 +208,18 @@ class RollBallDynEnv(RollBallEnv):
         """What the robot observes at the end of an attempt: final ball xy - goal xy, release speed."""
         return torch.cat([self.ball.pose.p[:, :2] - self.goal_xy(), self.v_release[:, None]], 1)
 
+    def binary_feedback(self):
+        """[long, left, release speed, release angle]: which side of the goal the ball stopped on, and the strike."""
+        e = self._line()
+        d = self.ball.pose.p[:, :2] - self.goal_xy()
+        long_ = ((d * e).sum(1) > 0).float()
+        left = ((e[:, 0] * d[:, 1] - e[:, 1] * d[:, 0]) > 0).float()
+        return torch.stack([long_, left, self.v_release, self.a_release], 1)
+
+    def ball_state(self):
+        """Live ball position and velocity (critic / training signal only; hidden from a blind policy)."""
+        return torch.cat([self.ball.pose.p, self.ball.linear_velocity], 1)
+
     def _potential(self):
         """RollBall-v1's dense reward towards the goal (reach the hit pose, then ball-goal distance), scaled to [0, 1]."""
         g = self.goal_xy()
@@ -213,7 +244,11 @@ class RollBallDynEnv(RollBallEnv):
 
     def _get_obs_extra(self, info: dict):
         obs = dict(tcp_pose=self.agent.tcp.pose.raw_pose)
-        if self.obs_mode_struct.use_state:
+        if self.obs_mode_struct.use_state and self.blind:
+            g = self.goal_disc.pose.p
+            b0 = torch.cat([self.start_params[:, :2], torch.full_like(g[:, :1], self.ball_radius)], 1)
+            obs.update(goal_pos=g, ball_init_pos=b0, tcp_to_ball_init=b0 - self.agent.tcp.pose.p, ball_init_to_goal=g - b0)
+        elif self.obs_mode_struct.use_state:
             g = self.goal_disc.pose.p
             obs.update(goal_pos=g, ball_pose=self.ball.pose.raw_pose, ball_vel=self.ball.linear_velocity,
                        tcp_to_ball_pos=self.ball.pose.p - self.agent.tcp.pose.p, ball_to_goal_pos=g - self.ball.pose.p)

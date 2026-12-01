@@ -38,7 +38,7 @@ def ramp(step, r):
 
 
 class DynAgent(nn.Module):
-    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5, u_slot=True, u_input=False, P=1):
+    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5, u_slot=True, u_input=False, P=1, cs_dim=0):
         super().__init__()
         # P hidden factors: u is (n,) for P = 1 (all original runs, unchanged shapes), (n, P) otherwise
         self.agent, self.K, self.u_slot, self.u_input, self.P = agent, K, u_slot, u_input, P
@@ -54,7 +54,9 @@ class DynAgent(nn.Module):
         self.motor = mlp(obs_dim + (P + 1 if u_slot else 1) + self.feat_dim + P * int(u_input), act_dim,
                          out_std=0.01 * np.sqrt(2))
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
-        self.critic = mlp(obs_dim + P + 2 + K * td, 1, out_std=1.0)
+        # cs_dim: live ball state appended LAST to the critic input (blind policies; the critic is training-only)
+        self.cs_dim = cs_dim
+        self.critic = mlp(obs_dim + P + 2 + K * td + cs_dim, 1, out_std=1.0)
 
     def col(self, u):  # u as (n, P) columns
         return u[:, None] if u.dim() == 1 else u
@@ -86,8 +88,9 @@ class DynAgent(nn.Module):
         uh = self.sq(self.theta_head(f))
         return self.motor(torch.cat([obs, self.col(uh), tfrac[:, None], f], -1)), uh
 
-    def value(self, obs, u, tfrac, kfrac, tok):
-        return self.critic(torch.cat([obs, self.col(u), tfrac[:, None], kfrac[:, None], tok.flatten(1)], -1)).squeeze(-1)
+    def value(self, obs, u, tfrac, kfrac, tok, cs=None):
+        x = [obs, self.col(u), tfrac[:, None], kfrac[:, None], tok.flatten(1)] + ([cs] if self.cs_dim else [])
+        return self.critic(torch.cat(x, -1)).squeeze(-1)
 
     def dist(self, mean):
         return Normal(mean, self.logstd.expand_as(mean).exp())
@@ -126,6 +129,12 @@ def parse():
                    help="training episodes always run all K attempts: a success pays its bonus, then the start state is "
                         "restored (token written) like a failure; done only after attempt K. Periodic/final evals in "
                         "ppo_dyn keep the standard mode (use eval_perf_dyn.py for perf@k)")
+    p.add_argument("--blind", action="store_true",
+                   help="policy sees no live ball state: only the ball's initial position and the goal (critic still "
+                        "gets the live ball state)")
+    p.add_argument("--feedback", choices=["full", "binary"], default="full",
+                   help="attempt token: full = final ball-goal xy + release speed; binary = long/left/success bits + "
+                        "release speed and angle (no metric miss distance)")
     p.add_argument("--curve", type=float, default=None,
                    help="two-factor regions: heading turn rate (rad/s) at |u2| = 1 (env default CURVE = 0.4); used in "
                         "training and every eval")
@@ -253,7 +262,8 @@ def main():
     out = str(LOG_ROOT / "runs" / args.name)
     run = RunDir(out, args)
     P = hidden_dim(args.train_region)
-    E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed, hidden_dim=P)
+    E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed, hidden_dim=P,
+                           blind=args.blind, feedback=args.feedback)
     E.u_obs_noise = args.u_obs_noise or 0.0
     E.continue_on_success = args.continue_on_success
     if args.train_goal_y_lo is not None:
@@ -262,7 +272,7 @@ def main():
         E.env.curve = args.curve
     dev = E.dev
     agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K, u_slot=not args.no_u_slot,
-                     u_input=args.u_obs_noise is not None, P=P).to(dev)
+                     u_input=args.u_obs_noise is not None, P=P, cs_dim=E.cs_dim).to(dev)
     if args.init_from:
         sd = torch.load(args.init_from, map_location=dev)
         sa = sd.get("args", {})
@@ -322,6 +332,7 @@ def main():
     b_obs, b_u, b_tok, b_k, b_t = z(E.obs_dim), z(), z(args.K, E.TD), z(dt=torch.long), z()
     b_u = z() if P == 1 else z(P)
     b_uo = z() if P == 1 else z(P)
+    b_cs = z(max(E.cs_dim, 1))
     b_a, b_logp, b_r, b_done, b_v = z(E.act_dim), z(), z(), z(), z()
 
     def prec(step):
@@ -342,9 +353,12 @@ def main():
         for s in range(T):
             b_obs[s], b_u[s], b_tok[s], b_k[s], b_t[s] = E.obs, E.u, E.tok, E.k, E.t_frac()
             b_uo[s] = E.u_obs
+            cs = E.critic_state()
+            if cs is not None:
+                b_cs[s] = cs
             a, logp = act(agent, E)
             with torch.no_grad():
-                b_v[s] = agent.value(E.obs, E.u, E.t_frac(), E.k_frac(), E.tok)
+                b_v[s] = agent.value(E.obs, E.u, E.t_frac(), E.k_frac(), E.tok, cs)
             b_a[s], b_logp[s] = a, logp
             k_before = E.k.clone()
             o = E.step(a, train_region=args.train_region)
@@ -368,7 +382,7 @@ def main():
             stats["to"] += o["timeout"].sum().item()
             stats["off"] += o["off"].sum().item()
         with torch.no_grad():
-            next_v = agent.value(E.obs, E.u, E.t_frac(), E.k_frac(), E.tok)
+            next_v = agent.value(E.obs, E.u, E.t_frac(), E.k_frac(), E.tok, E.critic_state())
             adv = torch.zeros_like(b_r)
             last = torch.zeros(n, device=dev)
             for s in reversed(range(T)):
@@ -384,6 +398,7 @@ def main():
         fl = lambda x: x.reshape(B, *x.shape[2:])
         f_obs, f_u, f_tok, f_k, f_t = fl(b_obs), fl(b_u), fl(b_tok), fl(b_k), fl(b_t)
         f_uo = fl(b_uo)
+        f_cs = fl(b_cs)
         f_a, f_lp, f_adv, f_ret = fl(b_a), fl(b_logp), fl(adv), fl(ret)
         adv_n = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
         warm = it < args.critic_warmup_iters
@@ -407,7 +422,7 @@ def main():
                     if uh is not None:
                         aux = ((uh - f_u[j]) ** 2).mean()
                         loss = loss + args.aux_theta * aux
-                v = agent.value(f_obs[j], f_u[j], f_t[j], f_k[j].float() / args.K, f_tok[j])
+                v = agent.value(f_obs[j], f_u[j], f_t[j], f_k[j].float() / args.K, f_tok[j], f_cs[j])
                 v_loss = 0.5 * ((v - f_ret[j]) ** 2).mean()
                 loss = loss + args.vf_coef * v_loss
                 opt.zero_grad(set_to_none=True)
