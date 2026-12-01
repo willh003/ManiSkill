@@ -217,3 +217,17 @@ ICL is flat across regions, with no train → gap drop:
 ## Artifacts
 - Runs: `logs/runs/dyn-rollball-{privileged,markov,icl}-{wide,narrow}-s*` (`results.json`, `checkpoints/final.pt`).
 - Chain script: the session scratchpad `dyn_chain.sh`. It is the same as submitting the commands listed in the implementation doc.
+
+## Oracle-only dropoff check on new windowed splits (2026-11-30)
+Goal: find a split where the u-aware oracle drops from train to val/test, before running ICL on it.
+u-aware oracle (privileged, K=1, from scratch, 80M), 2 seeds each; `eval_perf_dyn.py --regions <split>_{train,val,test}`, 2048 episodes per region.
+
+| split | train | val | test | oracle success (s0 / s1 / mean) train → val → test |
+|---|---|---|---|---|
+| winA | \|u\| in [0,.2]∪[.8,1] | (.2,.35)∪(.65,.8) | (.35,.65) | .51/.60/.56 → .56/.61/.59 → .54/.62/.58 |
+| winB | \|u\| in [.5,1] | (.3,.5) | <.3 (between the signs) | .60/.62/.61 → .58/.63/.61 → .53/.58/.55 |
+
+- winA: no dropoff (test ≥ train; the train set contains the hard high-decel end).
+- winB: small dropoff, ~0.06 (within the seed spread). Not used for ICL.
+- Reading: the oracle maps u → strike speed smoothly and monotonically, so gaps *inside* the trained u range interpolate easily. The only shift that has produced an oracle drop so far is extrapolation past the trained strike speeds (original val/test, |u| > .7).
+- No Markov/ICL runs were launched on winA/winB.
