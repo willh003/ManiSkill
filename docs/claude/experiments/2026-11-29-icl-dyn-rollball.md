@@ -180,6 +180,33 @@ Two attempts to separate "can ICL infer the unseen u" from "can the arm produce 
      - `icl-cont-win-s*`: init `markov-win-s*`.
      - `privileged-win-s0`: from scratch, 80M.
 
+### Results (2026-12-01; perf@k, plots `logs/plots/dyn_rollball_perf_{far,win}.png`)
+
+**Far training goals**
+
+- **Oracle.** It improves a lot.
+  - Test: 0.40 → 0.56. Val: 0.50 → 0.67. Train: 0.70 → 0.83.
+  - Its high-decel test strike goes 1.05 → 1.15 m/s, and the miss halves (−27 → −14 cm).
+- **ICL does not improve.**
+  - Test, attempts 2–5, mean of 3: 0.27–0.33, vs 0.32–0.36 with default goals. Seed 0 is weak again.
+  - High-decel strike after an undershoot: seeds 1–2 reach 0.96–1.01 m/s (was 0.94–0.98). The miss shrinks a little (−20 → −15 cm), not enough to land in the 12 cm disc.
+- **Markov-far (warm start).** First-strike success on test is unchanged (≈ 0.01–0.04).
+- **Reading.** Far goals teach harder strikes to a policy that knows u. The blind Markov warm start plus 30M of ICL fine-tuning barely moves the strike. ICL's ceiling is now an optimization / budget limit, not the training distribution.
+- Release-speed data: `logs/eval/overshoot_far.json`.
+
+**Windowed split**
+
+ICL is flat across regions, with no train → gap drop:
+
+| | train windows | val gap | test gap |
+|---|---|---|---|
+| ICL, attempts 2–5 | 0.33–0.36 | 0.36–0.39 | 0.32–0.35 |
+| Markov | 0.15 | 0.19 | 0.09 |
+| Oracle | 0.62 | 0.67 | 0.63 |
+
+- **Interpolation costs nothing.**
+- **The absolute level is low.** ICL reaches about half the oracle everywhere. Markov-win (from scratch, 60M, |u| up to 1) is a weaker warm start than markov-nou-wide.
+
 ## Speed cap check (2026-11-30)
 - **Policy strike.** The u-aware policy releases the ball at most about 0.98 m/s toward the goal. Feeding it u > 1 makes the strike collapse (0.54 m/s at u = 1.5).
 - **Physical capability.** CEM over open-loop actions, started from that strike, reaches 1.33 m/s and was still improving.

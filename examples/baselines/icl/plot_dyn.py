@@ -24,7 +24,10 @@ import numpy as np  # noqa: E402
 from ppo_dyn import LOG_ROOT  # noqa: E402
 
 REG = ["narrow", "wide", "val", "test"]
-TITLE = {"narrow": "|u| ≤ 0.25", "wide": "|u| ≤ 0.7 (train)", "val": "val: 0.7 < |u| ≤ 0.8", "test": "test: 0.8 < |u| ≤ 1"}
+TITLE = {"narrow": "|u| ≤ 0.25", "wide": "|u| ≤ 0.7 (train)", "val": "val: 0.7 < |u| ≤ 0.8", "test": "test: 0.8 < |u| ≤ 1",
+         "win_train": "train windows: |u| in [0,.25]∪[.4,.6]∪[.75,1]", "win_val": "val gap: .25 < |u| < .4",
+         "win_test": "test gap: .6 < |u| < .75"}
+WIN_REG = ["win_train", "win_val", "win_test"]
 # default view: the wide-trained, no-u-input arms (+ u-aware oracle); --all shows every arm (ALL_STYLE)
 MAIN_STYLE = {
     "icl-nou-wide": ("#124690", "-", "ICL (no u input), trained on |u| ≤ 0.7"),
@@ -32,6 +35,20 @@ MAIN_STYLE = {
     "icl-cont-wide": ("#0E7A51", "-", "ICL (no u input), trained with all 5 attempts per episode (continue on success)"),
     "markov-nou-wide": ("#a6a6a6", "-", "Markov (no u input), trained on |u| ≤ 0.7"),
     "privileged-wide": ("#E97BA4", "--", "u-aware oracle (true u given, 1 attempt), trained on |u| ≤ 0.7"),
+}
+# --view far: farther training goals (0.8-1.65 m; evals on the default 0.8-1.3 m goals) vs the default-goal arms
+FAR_STYLE = {
+    "icl-cont-far": ("#124690", "-", "ICL (no u input, continue on success), far training goals"),
+    "icl-cont-wide": ("#7fa3d9", "-", "ICL (no u input, continue on success), default training goals"),
+    "markov-far": ("#a6a6a6", "-", "Markov (no u input), far training goals"),
+    "privileged-far": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt), far training goals"),
+    "privileged-wide": ("#f2b5cc", ":", "u-aware oracle (true u, 1 attempt), default training goals"),
+}
+# --view win: interpolation split (train on |u| windows, val / test in the gaps)
+WIN_STYLE = {
+    "icl-cont-win": ("#124690", "-", "ICL (no u input, continue on success)"),
+    "markov-win": ("#a6a6a6", "-", "Markov (no u input)"),
+    "privileged-win": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt)"),
 }
 ALL_STYLE = {
     "icl-cont-wide": ("#894C12", "-", "ICL (no u input), continue-on-success training"),
@@ -64,18 +81,24 @@ def main():
     p.add_argument("--metric", choices=["perf", "pass"], default="perf")
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
+    p.add_argument("--view", choices=["main", "far", "win"], default="main")
     p.add_argument("--arms", nargs="+", default=None, help="only these arm keys, e.g. icl-cont-wide markov-nou-wide")
     a = p.parse_args()
     STYLE = ALL_STYLE if a.all else MAIN_STYLE
+    REG_ = REG
+    if a.view == "far":
+        STYLE = FAR_STYLE
+    elif a.view == "win":
+        STYLE, REG_ = WIN_STYLE, WIN_REG
     if a.arms:
         STYLE = {k: v for k, v in {**ALL_STYLE, **MAIN_STYLE}.items() if k in a.arms}
-    a.out = a.out or str(LOG_ROOT / "plots" / (f"dyn_rollball_{a.metric}{'_all' if a.all else ''}.png"))
+    a.out = a.out or str(LOG_ROOT / "plots" / (f"dyn_rollball_{a.metric}{'_all' if a.all else ''}{'' if a.view == 'main' else '_' + a.view}.png"))
     key = "perf_at_k" if a.metric == "perf" else "success_within"
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
     runs = load("perf.json" if a.metric == "perf" else "results.json", STYLE)
-    fig, axs = plt.subplots(2, len(REG), figsize=(3.4 * len(REG), 6.2), squeeze=False)
+    fig, axs = plt.subplots(2, len(REG_), figsize=(3.4 * max(len(REG_), 4), 6.2), squeeze=False)
     summary = {}
-    for j, reg in enumerate(REG):
+    for j, reg in enumerate(REG_):
         for k, (col, ls, lab) in STYLE.items():
             rs = [r[reg] for r in runs.get(k, []) if reg in r]
             if not rs:
@@ -101,6 +124,7 @@ def main():
         axs[1, j].set_ylim(bottom=0)
         for i in range(2):
             axs[i, j].grid(alpha=0.3)
+            axs[i, j].set_xticks(range(1, 6))
     axs[0, 0].set_ylabel("perf@k: success rate of attempt k" if a.metric == "perf" else "pass@k: success within k attempts")
     axs[1, 0].set_ylabel("final ball-goal distance (m)\nof attempt k")
     fig.legend(loc="lower center", ncol=2, fontsize=8, frameon=False)
