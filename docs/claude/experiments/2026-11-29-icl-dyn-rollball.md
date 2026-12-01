@@ -265,3 +265,14 @@ Success rate (1 attempt, 2048 episodes per region), seed 0 / seed 1 (mean):
 
 ### Sharper version launched: comp2 (curve 0.6, train band |d| <= .3, same test corners)
 `privileged-comp2-s{0,1}` (`--train_region comp2_train --curve 0.6`) and `privileged-comp2all-s{0,1}` (`--train_region comp_all --curve 0.6`), 80M, Tillicum 547633-547636. Code cfd5cb7 (`--curve` flag; eval_perf_dyn reads it from the run's args).
+
+### comp2 oracle results: clear dropoff from the held-out combinations
+Success rate (1 attempt, 2048 episodes per region), seed 0 / seed 1 (mean):
+
+| oracle (curve 0.6) | train band \|d\| <= .3 | val .3-1 | test \|d\| > 1 |
+|---|---|---|---|
+| privileged-comp2 (train band only) | .50 / .56 (.53) | .47 / .53 (.50) | .29 / .33 (.31) |
+| privileged-comp2all (every combination, reference) | .64 / .51 (.57) | .63 / .52 (.58) | .52 / .45 (.48) |
+
+- Train -> test drop .53 -> .31; the reference drops only .57 -> .48 on the same corners, so ~0.17 of test success is lost to the held-out combinations. Both band seeds are below both reference seeds on test.
+- Launched Markov -> ICL on comp2: `markov-comp2-s{0,1,2}` (no u, from scratch, 60M; 548543-548545), then `icl-cont-comp2-s{s}` (continue on success, no u, init from markov final, lr 1e-4, 100M) auto-submitted by `logs/eval/chain_comp2_icl.sh` when each Markov run finishes.
