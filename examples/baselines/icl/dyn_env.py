@@ -25,8 +25,13 @@ TD = 5
 # Interpolation split (win_*): train on windows spanning the whole range, val / test in the gaps between them, so every
 # test u lies between train u's (the strike speeds it needs were all practised in training).
 REGIONS = {"narrow": (0.0, 0.25), "wide": (0.0, 0.7), "val": (0.7, 0.8), "test": (0.8, 1.0),
-           "win_train": [(0.0, 0.25), (0.4, 0.6), (0.75, 1.0)], "win_val": (0.25, 0.4), "win_test": (0.6, 0.75)}
-EVAL_SEED = {"narrow": 11, "wide": 12, "val": 13, "test": 14, "win_train": 21, "win_val": 22, "win_test": 23}
+           "win_train": [(0.0, 0.25), (0.4, 0.6), (0.75, 1.0)], "win_val": (0.25, 0.4), "win_test": (0.6, 0.75),
+           # winA: two narrow windows at the ends, one wide test gap in the middle (gap 0.3 wide in |u|)
+           "winA_train": [(0.0, 0.2), (0.8, 1.0)], "winA_val": [(0.2, 0.35), (0.65, 0.8)], "winA_test": (0.35, 0.65),
+           # winB: train only |u| >= 0.5 (signed u in [-1,-.5] u [.5,1]); test around u = 0, between the two signs
+           "winB_train": (0.5, 1.0), "winB_val": (0.3, 0.5), "winB_test": (0.0, 0.3)}
+EVAL_SEED = {"narrow": 11, "wide": 12, "val": 13, "test": 14, "win_train": 21, "win_val": 22, "win_test": 23,
+             "winA_train": 31, "winA_val": 32, "winA_test": 33, "winB_train": 41, "winB_val": 42, "winB_test": 43}
 
 
 def sample_u(region, m, device, g=None):

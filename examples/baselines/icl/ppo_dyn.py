@@ -88,7 +88,7 @@ class DynAgent(nn.Module):
 def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--agent", choices=["privileged", "markov", "icl"], default="icl")
-    p.add_argument("--train_region", choices=["wide", "narrow", "win_train"], default="wide")
+    p.add_argument("--train_region", choices=["wide", "narrow", "win_train", "winA_train", "winB_train"], default="wide")
     p.add_argument("--K", type=int, default=None, help="attempts (default 1 privileged, 5 otherwise)")
     p.add_argument("--T_att", type=int, default=100)
     p.add_argument("--num_envs", type=int, default=1024)
@@ -430,7 +430,11 @@ def main():
     if it0 < n_iters:
         save("last.pt", n_iters)
         save("final.pt", n_iters)
-    regions = ["win_train", "win_val", "win_test"] if args.train_region == "win_train" else ["narrow", "wide", "val", "test"]
+    if args.train_region.endswith("_train"):  # windowed splits: <split>_{train,val,test}
+        sp = args.train_region[:-len("_train")]
+        regions = [f"{sp}_train", f"{sp}_val", f"{sp}_test"]
+    else:
+        regions = ["narrow", "wide", "val", "test"]
     res = evaluate(agent, E, args.final_eval_n, regions)
     run.save_json("results.json", dict(name=args.name, task="rollball_dyn", agent=args.agent, train_region=args.train_region,
                                         K=args.K, T_att=args.T_att, seed=args.seed, steps=gstep, results=res))

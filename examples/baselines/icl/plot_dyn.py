@@ -28,6 +28,9 @@ TITLE = {"narrow": "|u| ≤ 0.25", "wide": "|u| ≤ 0.7 (train)", "val": "val: 0
          "win_train": "train windows: |u| in [0,.25]∪[.4,.6]∪[.75,1]", "win_val": "val gap: .25 < |u| < .4",
          "win_test": "test gap: .6 < |u| < .75"}
 WIN_REG = ["win_train", "win_val", "win_test"]
+TITLE.update({"winA_train": "train: |u| in [0,.2]∪[.8,1]", "winA_val": "val: |u| in (.2,.35)∪(.65,.8)",
+              "winA_test": "test gap: .35 < |u| < .65", "winB_train": "train: |u| in [.5,1]",
+              "winB_val": "val: .3 < |u| < .5", "winB_test": "test: |u| < .3 (between the signs)"})
 # default view: the wide-trained, no-u-input arms (+ u-aware oracle); --all shows every arm (ALL_STYLE)
 MAIN_STYLE = {
     "icl-nou-wide": ("#124690", "-", "ICL (no u input), trained on |u| ≤ 0.7"),
@@ -44,6 +47,10 @@ FAR_STYLE = {
     "privileged-far": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt), far training goals"),
     "privileged-wide": ("#f2b5cc", ":", "u-aware oracle (true u, 1 attempt), default training goals"),
 }
+WINA_STYLE = {"icl-cont-winA": ("#124690", "-", "ICL (no u input, continue on success)"),
+              "markov-winA": ("#a6a6a6", "-", "Markov (no u input)"),
+              "privileged-winA": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt)")}
+WINB_STYLE = {k.replace("winA", "winB"): v for k, v in WINA_STYLE.items()}
 # --view win: interpolation split (train on |u| windows, val / test in the gaps)
 WIN_STYLE = {
     "icl-cont-win": ("#124690", "-", "ICL (no u input, continue on success)"),
@@ -81,7 +88,7 @@ def main():
     p.add_argument("--metric", choices=["perf", "pass"], default="perf")
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
-    p.add_argument("--view", choices=["main", "far", "win"], default="main")
+    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB"], default="main")
     p.add_argument("--arms", nargs="+", default=None, help="only these arm keys, e.g. icl-cont-wide markov-nou-wide")
     a = p.parse_args()
     STYLE = ALL_STYLE if a.all else MAIN_STYLE
@@ -90,6 +97,9 @@ def main():
         STYLE = FAR_STYLE
     elif a.view == "win":
         STYLE, REG_ = WIN_STYLE, WIN_REG
+    elif a.view in ("winA", "winB"):
+        STYLE = WINA_STYLE if a.view == "winA" else WINB_STYLE
+        REG_ = [f"{a.view}_{r}" for r in ("train", "val", "test")]
     if a.arms:
         STYLE = {k: v for k, v in {**ALL_STYLE, **MAIN_STYLE}.items() if k in a.arms}
     a.out = a.out or str(LOG_ROOT / "plots" / (f"dyn_rollball_{a.metric}{'_all' if a.all else ''}{'' if a.view == 'main' else '_' + a.view}.png"))
