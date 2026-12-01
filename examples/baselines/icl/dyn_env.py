@@ -24,7 +24,8 @@ TD = 5
 # Extrapolation split: train narrow/wide, val 0.7-0.8, test 0.8-1.0 (test needs stronger strikes than any train u).
 # Interpolation split (win_*): train on windows spanning the whole range, val / test in the gaps between them, so every
 # test u lies between train u's (the strike speeds it needs were all practised in training).
-REGIONS = {"narrow": (0.0, 0.25), "wide": (0.0, 0.7), "val": (0.7, 0.8), "test": (0.8, 1.0),
+# all: every |u| (reference oracle for the one-factor splits: it has seen every test region)
+REGIONS = {"all": (0.0, 1.0), "narrow": (0.0, 0.25), "wide": (0.0, 0.7), "val": (0.7, 0.8), "test": (0.8, 1.0),
            "win_train": [(0.0, 0.25), (0.4, 0.6), (0.75, 1.0)], "win_val": (0.25, 0.4), "win_test": (0.6, 0.75),
            # winA: two narrow windows at the ends, one wide test gap in the middle (gap 0.3 wide in |u|)
            "winA_train": [(0.0, 0.2), (0.8, 1.0)], "winA_val": [(0.2, 0.35), (0.65, 0.8)], "winA_test": (0.35, 0.65),
@@ -39,7 +40,7 @@ REGIONS = {"narrow": (0.0, 0.25), "wide": (0.0, 0.7), "val": (0.7, 0.8), "test":
 # comp2_*: sharper version (narrower train band |d| <= .3; run with ppo_dyn --curve 0.6), same test corners.
 COMP = {"comp_train": (0.0, 0.5), "comp_val": (0.5, 1.0), "comp_test": (1.0, 2.0), "comp_all": (0.0, 2.0),
         "comp2_train": (0.0, 0.3), "comp2_val": (0.3, 1.0)}
-EVAL_SEED = {"comp2_train": 61, "comp2_val": 62, "comp_all": 50, "comp_train": 51, "comp_val": 52, "comp_test": 53,"narrow": 11, "wide": 12, "val": 13, "test": 14, "win_train": 21, "win_val": 22, "win_test": 23,
+EVAL_SEED = {"all": 10, "comp2_train": 61, "comp2_val": 62, "comp_all": 50, "comp_train": 51, "comp_val": 52, "comp_test": 53,"narrow": 11, "wide": 12, "val": 13, "test": 14, "win_train": 21, "win_val": 22, "win_test": 23,
              "winA_train": 31, "winA_val": 32, "winA_test": 33, "winB_train": 41, "winB_val": 42, "winB_test": 43}
 
 

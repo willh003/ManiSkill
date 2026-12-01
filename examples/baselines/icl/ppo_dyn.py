@@ -96,7 +96,7 @@ class DynAgent(nn.Module):
 def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--agent", choices=["privileged", "markov", "icl"], default="icl")
-    p.add_argument("--train_region", choices=["wide", "narrow", "win_train", "winA_train", "winB_train", "comp_train", "comp_all", "comp2_train"], default="wide")
+    p.add_argument("--train_region", choices=["all", "wide", "narrow", "win_train", "winA_train", "winB_train", "comp_train", "comp_all", "comp2_train"], default="wide")
     p.add_argument("--K", type=int, default=None, help="attempts (default 1 privileged, 5 otherwise)")
     p.add_argument("--T_att", type=int, default=100)
     p.add_argument("--num_envs", type=int, default=1024)
@@ -456,7 +456,9 @@ def main():
     if it0 < n_iters:
         save("last.pt", n_iters)
         save("final.pt", n_iters)
-    if args.train_region == "comp_all":  # reference: every band of both comp splits
+    if args.train_region == "all":  # reference: train and test regions of every one-factor split
+        regions = ["wide", "val", "test", "win_train", "win_test", "winA_train", "winA_test", "winB_train", "winB_test"]
+    elif args.train_region == "comp_all":  # reference: every band of both comp splits
         regions = ["comp2_train", "comp_train", "comp2_val", "comp_val", "comp_test"]
     elif args.train_region.startswith("comp"):  # comp2 shares comp_test (|d| > 1)
         regions = [args.train_region, args.train_region.split("_")[0] + "_val", "comp_test"]
