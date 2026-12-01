@@ -27,7 +27,7 @@ from torch.distributions import Normal
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ppo"))
 from run_logging import LOG_ROOT, RunDir  # noqa: E402
 
-from dyn_env import EVAL_SEED, MultiAttemptDynEnv, sample_u  # noqa: E402
+from dyn_env import EVAL_SEED, MultiAttemptDynEnv, hidden_dim, sample_u  # noqa: E402
 from mani_skill.envs.tasks.tabletop.roll_ball_dyn import GOAL_Y_LO  # noqa: E402
 from models import TFEnc, mlp  # noqa: E402
 
@@ -38,48 +38,56 @@ def ramp(step, r):
 
 
 class DynAgent(nn.Module):
-    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5, u_slot=True, u_input=False):
+    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5, u_slot=True, u_input=False, P=1):
         super().__init__()
-        self.agent, self.K, self.u_slot, self.u_input = agent, K, u_slot, u_input
+        # P hidden factors: u is (n,) for P = 1 (all original runs, unchanged shapes), (n, P) otherwise
+        self.agent, self.K, self.u_slot, self.u_input, self.P = agent, K, u_slot, u_input, P
         assert not u_input or (agent == "icl" and not u_slot)
         if agent == "icl":
             self.hist = TFEnc(td, K)
             self.feat_dim = self.hist.out + 1
-            self.theta_head = mlp(self.feat_dim, 1, n=2, out_std=0.01)
+            self.theta_head = mlp(self.feat_dim, P, n=2, out_std=0.01)
         else:
             self.feat_dim = 0
         # u_slot=False: no theta input at all (motor sees [obs, t, feat]); theta_head becomes a detached probe
         # u_input (icl, no u slot): an observed (noisy in training) u appended as the LAST motor input
-        self.motor = mlp(obs_dim + (2 if u_slot else 1) + self.feat_dim + int(u_input), act_dim, out_std=0.01 * np.sqrt(2))
+        self.motor = mlp(obs_dim + (P + 1 if u_slot else 1) + self.feat_dim + P * int(u_input), act_dim,
+                         out_std=0.01 * np.sqrt(2))
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
-        self.critic = mlp(obs_dim + 1 + 2 + K * td, 1, out_std=1.0)
+        self.critic = mlp(obs_dim + P + 2 + K * td, 1, out_std=1.0)
+
+    def col(self, u):  # u as (n, P) columns
+        return u[:, None] if u.dim() == 1 else u
+
+    def sq(self, x):  # theta_head output back to u's shape
+        return x.squeeze(-1) if self.P == 1 else x
 
     def feat(self, tok, k):
         return torch.cat([self.hist(tok, k), (k.float() / self.K)[:, None]], -1)
 
     def theta_hat(self, tok, k):
-        return self.theta_head(self.feat(tok, k)).squeeze(-1)
+        return self.sq(self.theta_head(self.feat(tok, k)))
 
     def mean(self, obs, tfrac, u=None, tok=None, k=None):
         """Returns (action mean, u_hat or None)."""
         if self.agent == "privileged":
-            return self.motor(torch.cat([obs, u[:, None], tfrac[:, None]], -1)), None
+            return self.motor(torch.cat([obs, self.col(u), tfrac[:, None]], -1)), None
         if not self.u_slot:
             assert self.agent != "privileged"
             if self.agent == "markov":
                 return self.motor(torch.cat([obs, tfrac[:, None]], -1)), None
             f = self.feat(tok, k)
-            uh = self.theta_head(f.detach()).squeeze(-1)  # probe only: never reaches the policy
-            x = [obs, tfrac[:, None], f] + ([u[:, None]] if self.u_input else [])
+            uh = self.sq(self.theta_head(f.detach()))  # probe only: never reaches the policy
+            x = [obs, tfrac[:, None], f] + ([self.col(u)] if self.u_input else [])
             return self.motor(torch.cat(x, -1)), uh
         if self.agent == "markov":
-            return self.motor(torch.cat([obs, torch.zeros_like(tfrac)[:, None], tfrac[:, None]], -1)), None
+            return self.motor(torch.cat([obs, obs.new_zeros(len(obs), self.P), tfrac[:, None]], -1)), None
         f = self.feat(tok, k)
-        uh = self.theta_head(f).squeeze(-1)
-        return self.motor(torch.cat([obs, uh[:, None], tfrac[:, None], f], -1)), uh
+        uh = self.sq(self.theta_head(f))
+        return self.motor(torch.cat([obs, self.col(uh), tfrac[:, None], f], -1)), uh
 
     def value(self, obs, u, tfrac, kfrac, tok):
-        return self.critic(torch.cat([obs, u[:, None], tfrac[:, None], kfrac[:, None], tok.flatten(1)], -1)).squeeze(-1)
+        return self.critic(torch.cat([obs, self.col(u), tfrac[:, None], kfrac[:, None], tok.flatten(1)], -1)).squeeze(-1)
 
     def dist(self, mean):
         return Normal(mean, self.logstd.expand_as(mean).exp())
@@ -88,7 +96,7 @@ class DynAgent(nn.Module):
 def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--agent", choices=["privileged", "markov", "icl"], default="icl")
-    p.add_argument("--train_region", choices=["wide", "narrow", "win_train", "winA_train", "winB_train"], default="wide")
+    p.add_argument("--train_region", choices=["wide", "narrow", "win_train", "winA_train", "winB_train", "comp_train", "comp_all"], default="wide")
     p.add_argument("--K", type=int, default=None, help="attempts (default 1 privileged, 5 otherwise)")
     p.add_argument("--T_att", type=int, default=100)
     p.add_argument("--num_envs", type=int, default=1024)
@@ -124,7 +132,7 @@ def parse():
                         "the default goals")
     p.add_argument("--eval_every", type=int, default=100)
     p.add_argument("--eval_n", type=int, default=512)
-    p.add_argument("--eval_regions", nargs="+", default=["val"])
+    p.add_argument("--eval_regions", nargs="+", default=None, help="default: val, or <split>_val for <split>_train")
     p.add_argument("--final_eval_n", type=int, default=2048)
     p.add_argument("--ckpt_minutes", type=float, default=15)
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
@@ -134,6 +142,9 @@ def parse():
     a = p.parse_args()
     a.K = a.K or (1 if a.agent == "privileged" else 5)
     a.name = a.name or f"dyn-rollball-{a.agent}-{a.train_region}-s{a.seed}"
+    if a.eval_regions is None:
+        a.eval_regions = (["comp_val"] if a.train_region.startswith("comp") else
+                          [a.train_region[:-len("_train")] + "_val" if a.train_region.endswith("_train") else "val"])
     return a
 
 
@@ -169,7 +180,8 @@ def rollout_eval(agent, E, u, start):
         if uh is not None:
             st = live & (E.t == 0)
             kk = E.k.clamp(max=K - 1)
-            uerr_k[st, kk[st]] = (uh - E.u).abs()[st]
+            e = (uh - E.u).abs() if E.u.dim() == 1 else (uh - E.u).norm(dim=-1)
+            uerr_k[st, kk[st]] = e[st]
         a = agent.dist(mean).sample()
         k0 = E.k.clone()
         o = E.step(a)
@@ -195,8 +207,14 @@ def summarize(r, K):
                mean_attempts=a.mean().item(), dist_by_attempt=nanmean(r["dist_k"]), release_by_attempt=nanmean(r["rel_k"]),
                uerr_by_attempt=nanmean(r["uerr_k"]), timeout_rate=(r["n_to"].sum() / att).item(),
                off_rate=(r["n_off"].sum() / att).item())
-    # success within K by |u| bin (where in the region it fails)
-    au = r["u"].abs()
+    # success within K by |u| bin (where in the region it fails); two factors: by |u1 - u2|
+    u = r["u"]
+    if u.dim() == 2:
+        au = (u[:, 0] - u[:, 1]).abs()
+        out["by_absd"] = {f"{lo:.2f}-{lo + 0.25:.2f}": (a[(au >= lo) & (au < lo + 0.25)] <= K).float().mean().item()
+                          for lo in np.arange(0, 2.0, 0.25) if ((au >= lo) & (au < lo + 0.25)).any()}
+        return out
+    au = u.abs()
     out["by_absu"] = {f"{lo:.1f}-{lo + 0.1:.1f}": (a[(au >= lo) & (au < lo + 0.1)] <= K).float().mean().item()
                       for lo in np.arange(0, 1.0, 0.1) if ((au >= lo) & (au < lo + 0.1)).any()}
     out["by_sign"] = {s: (a[(r["u"] > 0) == (s == "+")] <= K).float().mean().item() for s in "+-"}
@@ -230,14 +248,15 @@ def main():
     np.random.seed(args.seed)
     out = str(LOG_ROOT / "runs" / args.name)
     run = RunDir(out, args)
-    E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed)
+    P = hidden_dim(args.train_region)
+    E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed, hidden_dim=P)
     E.u_obs_noise = args.u_obs_noise or 0.0
     E.continue_on_success = args.continue_on_success
     if args.train_goal_y_lo is not None:
         E.env.goal_y_lo = args.train_goal_y_lo
     dev = E.dev
     agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K, u_slot=not args.no_u_slot,
-                     u_input=args.u_obs_noise is not None).to(dev)
+                     u_input=args.u_obs_noise is not None, P=P).to(dev)
     if args.init_from:
         sd = torch.load(args.init_from, map_location=dev)
         sa = sd.get("args", {})
@@ -295,7 +314,8 @@ def main():
 
     z = lambda *s, dt=torch.float: torch.zeros(T, n, *s, dtype=dt, device=dev)
     b_obs, b_u, b_tok, b_k, b_t = z(E.obs_dim), z(), z(args.K, E.TD), z(dt=torch.long), z()
-    b_uo = z()
+    b_u = z() if P == 1 else z(P)
+    b_uo = z() if P == 1 else z(P)
     b_a, b_logp, b_r, b_done, b_v = z(E.act_dim), z(), z(), z(), z()
 
     def prec(step):
@@ -430,7 +450,9 @@ def main():
     if it0 < n_iters:
         save("last.pt", n_iters)
         save("final.pt", n_iters)
-    if args.train_region.endswith("_train"):  # windowed splits: <split>_{train,val,test}
+    if args.train_region.startswith("comp"):
+        regions = ["comp_train", "comp_val", "comp_test"]
+    elif args.train_region.endswith("_train"):  # windowed splits: <split>_{train,val,test}
         sp = args.train_region[:-len("_train")]
         regions = [f"{sp}_train", f"{sp}_val", f"{sp}_test"]
     else:

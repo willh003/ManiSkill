@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 
-from dyn_env import EVAL_SEED, MultiAttemptDynEnv, sample_u
+from dyn_env import EVAL_SEED, MultiAttemptDynEnv, hidden_dim, sample_u
 from ppo_dyn import DynAgent
 
 
@@ -53,14 +53,15 @@ def main():
         sd = torch.load(run / "checkpoints" / "final.pt", map_location="cuda")
         ra = sd["args"]
         K = ra["K"]
-        if E is None or E.K != K:
+        P = hidden_dim(ra["train_region"])
+        if E is None or E.K != K or E.priv_dim != P:
             if E is not None:
                 E.env.close()
-            E = MultiAttemptDynEnv(a.num_envs, K, ra["T_att"], ra["gamma"], seed=0)
+            E = MultiAttemptDynEnv(a.num_envs, K, ra["T_att"], ra["gamma"], seed=0, hidden_dim=P)
             E.continue_on_success = True
             E.set_precision(1.0)
         agent = DynAgent(ra["agent"], E.obs_dim, E.act_dim, E.TD, K, u_slot=not ra.get("no_u_slot", False),
-                         u_input=ra.get("u_obs_noise") is not None).to(E.dev)
+                         u_input=ra.get("u_obs_noise") is not None, P=P).to(E.dev)
         agent.load_state_dict(sd["agent"])
         agent.eval()
         torch.manual_seed(0)

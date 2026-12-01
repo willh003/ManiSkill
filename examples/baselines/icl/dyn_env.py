@@ -30,11 +30,31 @@ REGIONS = {"narrow": (0.0, 0.25), "wide": (0.0, 0.7), "val": (0.7, 0.8), "test":
            "winA_train": [(0.0, 0.2), (0.8, 1.0)], "winA_val": [(0.2, 0.35), (0.65, 0.8)], "winA_test": (0.35, 0.65),
            # winB: train only |u| >= 0.5 (signed u in [-1,-.5] u [.5,1]); test around u = 0, between the two signs
            "winB_train": (0.5, 1.0), "winB_val": (0.3, 0.5), "winB_test": (0.0, 0.3)}
-EVAL_SEED = {"narrow": 11, "wide": 12, "val": 13, "test": 14, "win_train": 21, "win_val": 22, "win_test": 23,
+# Compositional split (comp_*): two hidden factors u = (u1 decel, u2 curve), both in [-1, 1]; d = u1 - u2.
+# train |d| <= 0.5 (the two factors move together), val 0.5 < |d| <= 1, test |d| > 1 (the mismatched corners: e.g. slow
+# decel with a strong right curve). Each factor alone covers [-1, 1] in training; the test corners lie outside the
+# convex hull of the train band.
+# comp_all (whole square) is the reference: an oracle trained on every combination, to separate how hard the test
+# corners are from how well a train-band policy generalises to them.
+COMP = {"comp_train": (0.0, 0.5), "comp_val": (0.5, 1.0), "comp_test": (1.0, 2.0), "comp_all": (0.0, 2.0)}
+EVAL_SEED = {"comp_all": 50, "comp_train": 51, "comp_val": 52, "comp_test": 53,"narrow": 11, "wide": 12, "val": 13, "test": 14, "win_train": 21, "win_val": 22, "win_test": 23,
              "winA_train": 31, "winA_val": 32, "winA_test": 33, "winB_train": 41, "winB_val": 42, "winB_test": 43}
 
 
+def hidden_dim(region):
+    return 2 if region in COMP else 1
+
+
 def sample_u(region, m, device, g=None):
+    """(m,) u for 1-factor regions; (m, 2) [u1, u2] for comp_* (uniform on the square restricted to the |d| band)."""
+    if region in COMP:
+        lo, hi = COMP[region]
+        out = torch.empty(0, 2, device=device)
+        while len(out) < m:
+            c = torch.rand(8 * m, 2, device=device, generator=g) * 2 - 1
+            d = (c[:, 0] - c[:, 1]).abs()
+            out = torch.cat([out, c[(d > lo) & (d <= hi) | ((lo == 0) & (d == 0))]])
+        return out[:m]
     r = REGIONS[region]
     if isinstance(r, list):  # union of windows, uniform in |u|
         lo = torch.tensor([a for a, _ in r], device=device)
@@ -51,7 +71,7 @@ def sample_u(region, m, device, g=None):
 
 
 class MultiAttemptDynEnv:
-    def __init__(self, num_envs, K, T_att=100, gamma=0.98, shaping=1.0, seed=0, sim_kwargs=None):
+    def __init__(self, num_envs, K, T_att=100, gamma=0.98, shaping=1.0, seed=0, sim_kwargs=None, hidden_dim=1):
         self.K, self.gamma, self.shaping, self.T_att = K, gamma, shaping, T_att
         self.env = gym.make("RollBallDyn-v1", num_envs=num_envs, obs_mode="state", reward_mode="normalized_dense",
                             sim_backend="gpu", **(sim_kwargs or {})).unwrapped
@@ -61,9 +81,10 @@ class MultiAttemptDynEnv:
         self.act_low = torch.as_tensor(self.env.single_action_space.low, device=self.dev)
         self.act_high = torch.as_tensor(self.env.single_action_space.high, device=self.dev)
         obs, _ = self.env.reset(seed=seed)
-        self.obs, self.obs_dim, self.priv_dim = obs, obs.shape[1], 1
+        self.obs, self.obs_dim, self.priv_dim = obs, obs.shape[1], hidden_dim
         n, dev = self.n, self.dev
-        self.u = torch.zeros(n, device=dev)
+        us = (n,) if hidden_dim == 1 else (n, hidden_dim)  # u is (n,) for one factor, (n, 2) for [decel, curve]
+        self.u = torch.zeros(us, device=dev)
         self.t = torch.zeros(n, dtype=torch.long, device=dev)
         self.k = torch.zeros(n, dtype=torch.long, device=dev)
         self.tok = torch.zeros(n, K, TD, device=dev)
@@ -74,7 +95,7 @@ class MultiAttemptDynEnv:
         self.continue_on_success = False
         # observed damping u_obs = u + sigma * N(0,1), sigma ~ U(0, u_obs_noise) drawn once per episode (0 = clean, eval)
         self.u_obs_noise = 0.0
-        self.u_obs = torch.zeros(n, device=dev)
+        self.u_obs = torch.zeros(us, device=dev)
 
     # ------------------------------------------------------------------ episodes
     def _reset_envs(self, idx, new, start=None):
@@ -93,8 +114,8 @@ class MultiAttemptDynEnv:
 
     def _set_u_obs(self, idx):
         m = len(idx)
-        sig = self.u_obs_noise * torch.rand(m, device=self.dev)
-        self.u_obs[idx] = self.u[idx] + sig * torch.randn(m, device=self.dev)
+        sig = self.u_obs_noise * torch.rand(m, *([1] * (self.u.dim() - 1)), device=self.dev)
+        self.u_obs[idx] = self.u[idx] + sig * torch.randn_like(self.u[idx])
 
     def begin(self, idx, u, start=None):
         self.u[idx] = u
@@ -161,7 +182,7 @@ class MultiAttemptDynEnv:
 
     # ------------------------------------------------------------------ observations
     def priv(self):
-        return self.u[:, None]
+        return self.u[:, None] if self.u.dim() == 1 else self.u
 
     def t_frac(self):
         return self.t.float() / self.T_att
