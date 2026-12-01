@@ -252,3 +252,16 @@ perf@k (eval_perf_dyn, 2048 episodes per region; `logs/eval/perf_dyn_farlong.log
 - Env: `u2` in [-1, 1], ball heading turns at CURVE * u2 rad/s while rolling (CURVE = 0.4). Sideways drift over a 1 m roll ~0.19 m at decel 1 and ~0.38 m at decel 0.25, so the curve interacts with the decel.
 - Split (dyn_env COMP): d = u1 - u2. train |d| <= .5, val .5 < |d| <= 1, test |d| > 1 (mismatched corners, outside the convex hull of the train band; each factor alone covers [-1, 1] in training). `comp_all` = whole square, a reference oracle that sees the test combinations.
 - Oracle-only check (as before ICL): `privileged-comp-s{0,1}` (train band) and `privileged-compall-s{0,1}` (reference), 80M from scratch, Tillicum 545993-545996. Dropoff = privileged-comp test well below its train and below privileged-compall on test.
+
+### Two-factor oracle check, first version (curve 0.4, train band |d| <= .5) — results
+Success rate (1 attempt, 2048 episodes per region), seed 0 / seed 1 (mean):
+
+| oracle | train | val | test (\|d\| > 1) |
+|---|---|---|---|
+| privileged-comp (train band) | .72 / .57 (.64) | .70 / .50 (.60) | .55 / .35 (.45) |
+| privileged-compall (every combination, reference) | .58 / .62 (.60) | .59 / .60 (.59) | .49 / .51 (.50) |
+
+- Raw train -> test drop 0.19, but the reference already drops ~0.10 on the test corners (light decel + strong curve = long curving rolls), so the held-out combinations cost only ~0.05 on average (seed 0 at the reference, seed 1 well below).
+
+### Sharper version launched: comp2 (curve 0.6, train band |d| <= .3, same test corners)
+`privileged-comp2-s{0,1}` (`--train_region comp2_train --curve 0.6`) and `privileged-comp2all-s{0,1}` (`--train_region comp_all --curve 0.6`), 80M, Tillicum 547633-547636. Code cfd5cb7 (`--curve` flag; eval_perf_dyn reads it from the run's args).
