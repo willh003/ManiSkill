@@ -43,7 +43,8 @@ MAIN_STYLE = {
 }
 # --view far: farther training goals (0.8-1.65 m; evals on the default 0.8-1.3 m goals) vs the default-goal arms
 FAR_STYLE = {
-    "icl-cont-far": ("#124690", "-", "ICL (no u input, continue on success), far training goals"),
+    "icl-cont-farlong": ("#0b2a57", "-", "ICL (no u input, continue on success), far training goals, 100M steps"),
+    "icl-cont-far": ("#124690", "-", "ICL (no u input, continue on success), far training goals, 30M steps"),
     "icl-cont-wide": ("#7fa3d9", "-", "ICL (no u input, continue on success), default training goals"),
     "markov-far": ("#a6a6a6", "-", "Markov (no u input), far training goals"),
     "privileged-far": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt), far training goals"),

@@ -231,3 +231,24 @@ u-aware oracle (privileged, K=1, from scratch, 80M), 2 seeds each; `eval_perf_dy
 - winB: small dropoff, ~0.06 (within the seed spread). Not used for ICL.
 - Reading: the oracle maps u → strike speed smoothly and monotonically, so gaps *inside* the trained u range interpolate easily. The only shift that has produced an oracle drop so far is extrapolation past the trained strike speeds (original val/test, |u| > .7).
 - No Markov/ICL runs were launched on winA/winB.
+
+## Far-goal ICL trained longer (icl-cont-farlong, 100M total) (2026-12-01)
+`icl-cont-farlong-s{0,1,2}`: init from icl-cont-far-s{s} (30M), +70M, lr 1e-4, far training goals, continue on success.
+perf@k (eval_perf_dyn, 2048 episodes per region; `logs/eval/perf_dyn_farlong.log`), attempts 2-5:
+
+| seed | val | test | test at 30M (icl-cont-far) |
+|---|---|---|---|
+| s0 | 0.24-0.28 | 0.16-0.18 | 0.11-0.13 |
+| s1 | 0.67-0.71 | 0.50-0.60 | 0.32-0.40 |
+| s2 | 0.66-0.71 | 0.51-0.58 | 0.37-0.46 |
+| u-aware oracle (far goals, 1 attempt) | 0.67 | 0.56 | |
+
+- s1/s2 reach the far-goal oracle on test by attempt 3. s0 never learned the in-context correction (as at 30M).
+- Train attempt success plateaued (s1/s2 ~0.57 -> ~0.61 over the extra 70M).
+- Release-speed diagnostic (`logs/eval/overshoot_farlong.json`): high-decel test strikes are still ~1.0 m/s (needed ~1.4; miss -11 to -15 cm). The gain is mostly precision: |miss| on the low-decel test side ~10 cm vs larger at 30M; the speed ceiling did not move.
+- Plot: `logs/plots/dyn_rollball_perf_far.png` (`plot_dyn.py --view far`; 3-seed means are pulled down by s0).
+
+## Second hidden factor: curve (compositional split) — launched 2026-12-01
+- Env: `u2` in [-1, 1], ball heading turns at CURVE * u2 rad/s while rolling (CURVE = 0.4). Sideways drift over a 1 m roll ~0.19 m at decel 1 and ~0.38 m at decel 0.25, so the curve interacts with the decel.
+- Split (dyn_env COMP): d = u1 - u2. train |d| <= .5, val .5 < |d| <= 1, test |d| > 1 (mismatched corners, outside the convex hull of the train band; each factor alone covers [-1, 1] in training). `comp_all` = whole square, a reference oracle that sees the test combinations.
+- Oracle-only check (as before ICL): `privileged-comp-s{0,1}` (train band) and `privileged-compall-s{0,1}` (reference), 80M from scratch, Tillicum 545993-545996. Dropoff = privileged-comp test well below its train and below privileged-compall on test.
