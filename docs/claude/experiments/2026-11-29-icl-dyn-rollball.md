@@ -281,3 +281,19 @@ Success rate (1 attempt, 2048 episodes per region), seed 0 / seed 1 (mean):
 `plot_splits.py` -> `logs/plots/dyn_rollball_splits.png`: per split, schematic + u-aware oracle train -> test success, vs a
 reference oracle trained on everything (one-factor: `privileged-all-s{0,1}`, |u| in [0,1], launched 2026-12-01, Tillicum 548653-548654; two-factor: compall / comp2all).
 Oracle drop (train -> test): extrapolation -0.30, windows +0.01, winA +0.02, winB -0.06, decel×curve 0.4 -0.19 (reference -0.10), decel×curve 0.6 band .3 -0.22 (reference -0.09).
+
+## Blind policy + binary feedback, extrapolation split (launched 2026-12-01)
+Motivation: in every earlier run the attempt token carried the exact final miss (ball - goal xy) and the release speed, so
+the damping can be read off almost exactly (stopping distance = v^2 / 2a): ICL can become the u-aware oracle instead of
+learning a reusable "hit harder / softer" operator. Now:
+- `--blind`: the policy sees robot state, tcp pose, goal, and the ball's INITIAL position only (no live ball pose/velocity).
+  Check: the ball does not move before it is struck (idle 100 steps: max 0.08 mm; oracle approach until contact: max
+  0.3 mm over 1024 episodes). Teleporting the ball leaves the blind observation unchanged (full obs changes by 0.40).
+  The critic (training only) still gets the live ball state (`cs_dim` 6) and u.
+- `--feedback binary`: token = [long, left, success, release speed, release angle, fell off, timed out]. long/left are
+  relative to the initial-ball -> goal line; release speed/angle describe the strike itself (damping acts only after
+  release). No metric miss distance.
+- Split: original extrapolation (train |u| <= .7, val .7-.8, test .8-1), default goals.
+- Runs (Tillicum): `privileged-blind-s{0,1}` (80M, reference), `markov-blind-s{0,1,2}` (no u, 60M, `--feedback binary`
+  so the critic input matches ICL's), then `icl-blind-s{s}` (continue on success, lr 1e-4, 100M, init from markov-blind)
+  auto-submitted by `logs/eval/chain_blind_icl.sh`. Code 633efb9.
