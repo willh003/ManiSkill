@@ -276,3 +276,8 @@ Success rate (1 attempt, 2048 episodes per region), seed 0 / seed 1 (mean):
 
 - Train -> test drop .53 -> .31; the reference drops only .57 -> .48 on the same corners, so ~0.17 of test success is lost to the held-out combinations. Both band seeds are below both reference seeds on test.
 - Launched Markov -> ICL on comp2: `markov-comp2-s{0,1,2}` (no u, from scratch, 60M; 548543-548545), then `icl-cont-comp2-s{s}` (continue on success, no u, init from markov final, lr 1e-4, 100M) auto-submitted by `logs/eval/chain_comp2_icl.sh` when each Markov run finishes.
+
+## Overview of every split tried (2026-12-01)
+`plot_splits.py` -> `logs/plots/dyn_rollball_splits.png`: per split, schematic + u-aware oracle train -> test success, vs a
+reference oracle trained on everything (one-factor: `privileged-all-s{0,1}`, |u| in [0,1], launched 2026-12-01, Tillicum 548653-548654; two-factor: compall / comp2all).
+Oracle drop (train -> test): extrapolation -0.30, windows +0.01, winA +0.02, winB -0.06, decel×curve 0.4 -0.19 (reference -0.10), decel×curve 0.6 band .3 -0.22 (reference -0.09).
