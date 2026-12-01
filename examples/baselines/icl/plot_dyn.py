@@ -32,7 +32,8 @@ TITLE.update({"winA_train": "train: |u| in [0,.2]∪[.8,1]", "winA_val": "val: |
               "winA_test": "test gap: .35 < |u| < .65", "winB_train": "train: |u| in [.5,1]",
               "winB_val": "val: .3 < |u| < .5", "winB_test": "test: |u| < .3 (between the signs)",
               "comp_train": "train: |u1 - u2| ≤ .5", "comp_val": "val: .5 < |u1 - u2| ≤ 1",
-              "comp_test": "test: |u1 - u2| > 1 (mismatched corners)"})
+              "comp_test": "test: |u1 - u2| > 1 (mismatched corners)",
+              "comp2_train": "train: |u1 - u2| ≤ .3", "comp2_val": "val: .3 < |u1 - u2| ≤ 1"})
 # default view: the wide-trained, no-u-input arms (+ u-aware oracle); --all shows every arm (ALL_STYLE)
 MAIN_STYLE = {
     "icl-nou-wide": ("#124690", "-", "ICL (no u input), trained on |u| ≤ 0.7"),
@@ -96,7 +97,7 @@ def main():
     p.add_argument("--metric", choices=["perf", "pass"], default="perf")
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
-    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp"], default="main")
+    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2"], default="main")
     p.add_argument("--arms", nargs="+", default=None, help="only these arm keys, e.g. icl-cont-wide markov-nou-wide")
     a = p.parse_args()
     STYLE = ALL_STYLE if a.all else MAIN_STYLE
@@ -107,6 +108,9 @@ def main():
         STYLE, REG_ = WIN_STYLE, WIN_REG
     elif a.view == "comp":
         STYLE, REG_ = COMP_STYLE, ["comp_train", "comp_val", "comp_test"]
+    elif a.view == "comp2":  # curve 0.6, train band |d| <= .3
+        STYLE = {k.replace("comp", "comp2").replace("comp2all", "comp2all"): v for k, v in COMP_STYLE.items()}
+        REG_ = ["comp2_train", "comp2_val", "comp_test"]
     elif a.view in ("winA", "winB"):
         STYLE = WINA_STYLE if a.view == "winA" else WINB_STYLE
         REG_ = [f"{a.view}_{r}" for r in ("train", "val", "test")]

@@ -36,8 +36,10 @@ REGIONS = {"narrow": (0.0, 0.25), "wide": (0.0, 0.7), "val": (0.7, 0.8), "test":
 # convex hull of the train band.
 # comp_all (whole square) is the reference: an oracle trained on every combination, to separate how hard the test
 # corners are from how well a train-band policy generalises to them.
-COMP = {"comp_train": (0.0, 0.5), "comp_val": (0.5, 1.0), "comp_test": (1.0, 2.0), "comp_all": (0.0, 2.0)}
-EVAL_SEED = {"comp_all": 50, "comp_train": 51, "comp_val": 52, "comp_test": 53,"narrow": 11, "wide": 12, "val": 13, "test": 14, "win_train": 21, "win_val": 22, "win_test": 23,
+# comp2_*: sharper version (narrower train band |d| <= .3; run with ppo_dyn --curve 0.6), same test corners.
+COMP = {"comp_train": (0.0, 0.5), "comp_val": (0.5, 1.0), "comp_test": (1.0, 2.0), "comp_all": (0.0, 2.0),
+        "comp2_train": (0.0, 0.3), "comp2_val": (0.3, 1.0)}
+EVAL_SEED = {"comp2_train": 61, "comp2_val": 62, "comp_all": 50, "comp_train": 51, "comp_val": 52, "comp_test": 53,"narrow": 11, "wide": 12, "val": 13, "test": 14, "win_train": 21, "win_val": 22, "win_test": 23,
              "winA_train": 31, "winA_val": 32, "winA_test": 33, "winB_train": 41, "winB_val": 42, "winB_test": 43}
 
 

@@ -96,7 +96,7 @@ class DynAgent(nn.Module):
 def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--agent", choices=["privileged", "markov", "icl"], default="icl")
-    p.add_argument("--train_region", choices=["wide", "narrow", "win_train", "winA_train", "winB_train", "comp_train", "comp_all"], default="wide")
+    p.add_argument("--train_region", choices=["wide", "narrow", "win_train", "winA_train", "winB_train", "comp_train", "comp_all", "comp2_train"], default="wide")
     p.add_argument("--K", type=int, default=None, help="attempts (default 1 privileged, 5 otherwise)")
     p.add_argument("--T_att", type=int, default=100)
     p.add_argument("--num_envs", type=int, default=1024)
@@ -126,6 +126,9 @@ def parse():
                    help="training episodes always run all K attempts: a success pays its bonus, then the start state is "
                         "restored (token written) like a failure; done only after attempt K. Periodic/final evals in "
                         "ppo_dyn keep the standard mode (use eval_perf_dyn.py for perf@k)")
+    p.add_argument("--curve", type=float, default=None,
+                   help="two-factor regions: heading turn rate (rad/s) at |u2| = 1 (env default CURVE = 0.4); used in "
+                        "training and every eval")
     p.add_argument("--train_goal_y_lo", type=float, default=None,
                    help="training only: sample goal y in [this, -0.3] instead of [-0.6, -0.3] (farther goals need harder "
                         "strikes, so the train u range covers the release speeds the test u range needs); evals keep "
@@ -143,7 +146,8 @@ def parse():
     a.K = a.K or (1 if a.agent == "privileged" else 5)
     a.name = a.name or f"dyn-rollball-{a.agent}-{a.train_region}-s{a.seed}"
     if a.eval_regions is None:
-        a.eval_regions = (["comp_val"] if a.train_region.startswith("comp") else
+        a.eval_regions = ([a.train_region.split("_")[0] + "_val" if a.train_region != "comp_all" else "comp_val"]
+                          if a.train_region.startswith("comp") else
                           [a.train_region[:-len("_train")] + "_val" if a.train_region.endswith("_train") else "val"])
     return a
 
@@ -254,6 +258,8 @@ def main():
     E.continue_on_success = args.continue_on_success
     if args.train_goal_y_lo is not None:
         E.env.goal_y_lo = args.train_goal_y_lo
+    if args.curve is not None:
+        E.env.curve = args.curve
     dev = E.dev
     agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K, u_slot=not args.no_u_slot,
                      u_input=args.u_obs_noise is not None, P=P).to(dev)
@@ -450,8 +456,10 @@ def main():
     if it0 < n_iters:
         save("last.pt", n_iters)
         save("final.pt", n_iters)
-    if args.train_region.startswith("comp"):
-        regions = ["comp_train", "comp_val", "comp_test"]
+    if args.train_region == "comp_all":  # reference: every band of both comp splits
+        regions = ["comp2_train", "comp_train", "comp2_val", "comp_val", "comp_test"]
+    elif args.train_region.startswith("comp"):  # comp2 shares comp_test (|d| > 1)
+        regions = [args.train_region, args.train_region.split("_")[0] + "_val", "comp_test"]
     elif args.train_region.endswith("_train"):  # windowed splits: <split>_{train,val,test}
         sp = args.train_region[:-len("_train")]
         regions = [f"{sp}_train", f"{sp}_val", f"{sp}_test"]

@@ -34,7 +34,7 @@ DECEL_MID, DECEL_RATIO = 0.5, 2.0  # decel in [0.25, 1.0] m/s^2 for u in [-1, 1]
 V_STOP = 0.03  # ball counts as at rest below this planar speed (m/s)
 CLEAR = 0.07  # released: ball moving and its surface this far from the tcp (fingers touch it at 0.03-0.05)
 RETOUCH = 0.05  # after the release, tcp this close to the ball surface again = a second touch (attempt fails)
-CURVE = 0.4  # heading turn rate (rad/s) at |u2| = 1; a 1 m roll drifts sideways ~0.19 m (decel 1) to ~0.38 m (decel 0.25)
+CURVE = 0.4  # default heading turn rate (rad/s) at |u2| = 1 (self.curve; ppo_dyn --curve); a 1 m roll drifts sideways ~0.19 m (decel 1) to ~0.38 m (decel 0.25)
 R_FINAL, R_EASY = 0.12, 0.25
 GOAL_Y_LO, GOAL_Y_HI = -0.6, -0.3
 QPOS0 = np.array([0.0, np.pi / 8, 0, -np.pi * 5 / 8, 0, np.pi * 3 / 4, np.pi / 4, 0.04, 0.04])
@@ -49,6 +49,7 @@ class RollBallDynEnv(RollBallEnv):
         # goal y is sampled in [goal_y_lo, -0.3]; -0.6 (0.8-1.3 m from the ball) is the eval / default range.
         # ppo_dyn --train_goal_y_lo lowers it in training only (farther goals: harder strikes without new u)
         self.goal_y_lo = GOAL_Y_LO
+        self.curve = CURVE
         super().__init__(*args, **kwargs)
 
     def _load_scene(self, options: dict):
@@ -144,7 +145,7 @@ class RollBallDynEnv(RollBallEnv):
         new_speed = (speed - self.decel() / self.sim_freq).clamp(min=0)
         f = torch.where(act & (speed > 1e-6), new_speed / speed.clamp(min=1e-6), torch.ones_like(speed))
         # curve: rotate the planar linear and angular velocity by the same angle (keeps the rolling constraint)
-        th = torch.where(act & (speed > 1e-3), CURVE * self.u2 / self.sim_freq, torch.zeros_like(speed))
+        th = torch.where(act & (speed > 1e-3), self.curve * self.u2 / self.sim_freq, torch.zeros_like(speed))
         if (f < 1).any() or (th != 0).any():
             c, s_ = torch.cos(th), torch.sin(th)
             for x in (v, w):
