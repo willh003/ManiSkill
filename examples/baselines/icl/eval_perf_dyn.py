@@ -54,11 +54,11 @@ def main():
         ra = sd["args"]
         K = ra["K"]
         P = hidden_dim(ra["train_region"])
-        bl, fbk = ra.get("blind", False), ra.get("feedback", "full")
-        if E is None or E.K != K or E.priv_dim != P or E.blind != bl or E.feedback != fbk:
+        hb, fbk = ra.get("hide_ball", False), ra.get("feedback", "full")
+        if E is None or E.K != K or E.priv_dim != P or E.hide_ball != hb or E.feedback != fbk:
             if E is not None:
                 E.env.close()
-            E = MultiAttemptDynEnv(a.num_envs, K, ra["T_att"], ra["gamma"], seed=0, hidden_dim=P, blind=bl, feedback=fbk)
+            E = MultiAttemptDynEnv(a.num_envs, K, ra["T_att"], ra["gamma"], seed=0, hidden_dim=P, hide_ball=hb, feedback=fbk)
             E.continue_on_success = True
             E.set_precision(1.0)
         if ra.get("curve") is not None:

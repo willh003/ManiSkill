@@ -16,9 +16,10 @@ Miss (attempt over without success): the ball was released and has stopped outsi
 the gripper touched it again after the release (one strike per attempt: no dribbling, which would let the robot watch the
 ball slow down and correct within an attempt).
 
-Blind observation (self.blind = True; dyn_env / ppo_dyn --blind): the policy sees no live ball state. Observation =
-robot qpos/qvel, tcp pose, goal position, and the ball's INITIAL position (from the episode start; the ball does not move
-before it is struck: <= 0.3 mm over 1024 episodes), tcp -> initial ball, initial ball -> goal.
+Ball hidden after release (self.hide_ball = True; ppo_dyn --hide_ball): the observation = robot qpos/qvel, tcp pose,
+goal position, ball position, ball velocity, tcp -> ball, ball -> goal, where every ball field is LIVE until the release
+and FROZEN at its release-time value afterwards (the policy never sees the ball roll, so it cannot watch the damping act;
+the damping only acts after the release, verified: the decel hook never changes an unreleased ball).
 binary_feedback(): end-of-attempt feedback with no metric information about where the ball stopped:
 [long (1 = stopped past the goal along the initial-ball -> goal line), left (1 = stopped left of that line),
  release speed, release angle relative to that line] (the last two describe the strike itself, not the dynamics).
@@ -57,7 +58,7 @@ class RollBallDynEnv(RollBallEnv):
         # ppo_dyn --train_goal_y_lo lowers it in training only (farther goals: harder strikes without new u)
         self.goal_y_lo = GOAL_Y_LO
         self.curve = CURVE
-        self.blind = False
+        self.hide_ball = False
         super().__init__(*args, **kwargs)
 
     def _load_scene(self, options: dict):
@@ -91,6 +92,7 @@ class RollBallDynEnv(RollBallEnv):
             self._released = torch.zeros(n, dtype=torch.bool, device=dev)
             self.v_release = torch.zeros(n, device=dev)
             self.a_release = torch.zeros(n, device=dev)
+            self.ball_frozen = torch.zeros(n, 6, device=dev)  # ball pos, vel at the release (hide_ball obs)
             self.reached_status = self.reached_status.to(dev)
 
     def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
@@ -180,6 +182,7 @@ class RollBallDynEnv(RollBallEnv):
             v, e = self.ball.linear_velocity[:, :2], self._line()
             ang = torch.atan2(e[:, 0] * v[:, 1] - e[:, 1] * v[:, 0], (e * v).sum(1))
             self.a_release = torch.where(newly, ang, self.a_release)
+            self.ball_frozen = torch.where(newly[:, None], self.ball_state(), self.ball_frozen)
         self._released |= newly
         return newly
 
@@ -217,7 +220,7 @@ class RollBallDynEnv(RollBallEnv):
         return torch.stack([long_, left, self.v_release, self.a_release], 1)
 
     def ball_state(self):
-        """Live ball position and velocity (critic / training signal only; hidden from a blind policy)."""
+        """Live ball position and velocity (critic / training signal; a --hide_ball policy sees it only until the release)."""
         return torch.cat([self.ball.pose.p, self.ball.linear_velocity], 1)
 
     def _potential(self):
@@ -244,10 +247,11 @@ class RollBallDynEnv(RollBallEnv):
 
     def _get_obs_extra(self, info: dict):
         obs = dict(tcp_pose=self.agent.tcp.pose.raw_pose)
-        if self.obs_mode_struct.use_state and self.blind:
+        if self.obs_mode_struct.use_state and self.hide_ball:
             g = self.goal_disc.pose.p
-            b0 = torch.cat([self.start_params[:, :2], torch.full_like(g[:, :1], self.ball_radius)], 1)
-            obs.update(goal_pos=g, ball_init_pos=b0, tcp_to_ball_init=b0 - self.agent.tcp.pose.p, ball_init_to_goal=g - b0)
+            bs = torch.where(self._released[:, None], self.ball_frozen, self.ball_state())
+            bp, bv = bs[:, :3], bs[:, 3:]
+            obs.update(goal_pos=g, ball_pos=bp, ball_vel=bv, tcp_to_ball_pos=bp - self.agent.tcp.pose.p, ball_to_goal_pos=g - bp)
         elif self.obs_mode_struct.use_state:
             g = self.goal_disc.pose.p
             obs.update(goal_pos=g, ball_pose=self.ball.pose.raw_pose, ball_vel=self.ball.linear_velocity,

@@ -54,7 +54,7 @@ class DynAgent(nn.Module):
         self.motor = mlp(obs_dim + (P + 1 if u_slot else 1) + self.feat_dim + P * int(u_input), act_dim,
                          out_std=0.01 * np.sqrt(2))
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
-        # cs_dim: live ball state appended LAST to the critic input (blind policies; the critic is training-only)
+        # cs_dim: live ball state appended LAST to the critic input (--hide_ball; the critic is training-only)
         self.cs_dim = cs_dim
         self.critic = mlp(obs_dim + P + 2 + K * td + cs_dim, 1, out_std=1.0)
 
@@ -129,9 +129,9 @@ def parse():
                    help="training episodes always run all K attempts: a success pays its bonus, then the start state is "
                         "restored (token written) like a failure; done only after attempt K. Periodic/final evals in "
                         "ppo_dyn keep the standard mode (use eval_perf_dyn.py for perf@k)")
-    p.add_argument("--blind", action="store_true",
-                   help="policy sees no live ball state: only the ball's initial position and the goal (critic still "
-                        "gets the live ball state)")
+    p.add_argument("--hide_ball", action="store_true",
+                   help="the policy sees the ball live until the release and frozen at its release-time state after "
+                        "it (never sees it roll); the critic still gets the live ball state")
     p.add_argument("--feedback", choices=["full", "binary"], default="full",
                    help="attempt token: full = final ball-goal xy + release speed; binary = long/left/success bits + "
                         "release speed and angle (no metric miss distance)")
@@ -263,7 +263,7 @@ def main():
     run = RunDir(out, args)
     P = hidden_dim(args.train_region)
     E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed, hidden_dim=P,
-                           blind=args.blind, feedback=args.feedback)
+                           hide_ball=args.hide_ball, feedback=args.feedback)
     E.u_obs_noise = args.u_obs_noise or 0.0
     E.continue_on_success = args.continue_on_success
     if args.train_goal_y_lo is not None:

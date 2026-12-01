@@ -8,7 +8,7 @@ attempts of at most T_att control steps each.
   - after the K-th failed attempt the episode ends
 Token of a failed attempt (what the robot saw, no privileged info):
   [final ball xy - goal xy (2) | ball speed at release (1) | fell off the table (1) | timed out (1)]
---feedback binary (with --blind): token = [long, left, success, release speed, release angle, fell off, timed out]
+--feedback binary (with --hide_ball): token = [long, left, success, release speed, release angle, fell off, timed out]
   (dyn_env.TD_BINARY): which side of the goal the ball stopped on (0/1 each), whether it was a success, and the strike
   itself; no metric distance, so the damping can only be bracketed by searching (harder / softer).
 Reward (training): as attempt_env.py: 1[success] (+ potential-based shaping); ppo_dyn --reward dense instead uses
@@ -79,16 +79,16 @@ def sample_u(region, m, device, g=None):
 
 class MultiAttemptDynEnv:
     def __init__(self, num_envs, K, T_att=100, gamma=0.98, shaping=1.0, seed=0, sim_kwargs=None, hidden_dim=1,
-                 blind=False, feedback="full"):
+                 hide_ball=False, feedback="full"):
         self.K, self.gamma, self.shaping, self.T_att = K, gamma, shaping, T_att
         self.env = gym.make("RollBallDyn-v1", num_envs=num_envs, obs_mode="state", reward_mode="normalized_dense",
                             sim_backend="gpu", **(sim_kwargs or {})).unwrapped
         self.n, self.dev = num_envs, self.env.device
         assert feedback in ("full", "binary")
-        self.blind, self.feedback = blind, feedback
-        self.env.blind = blind  # before the first reset below, so obs_dim is the blind one
+        self.hide_ball, self.feedback = hide_ball, feedback
+        self.env.hide_ball = hide_ball  # before the first reset below, so obs_dim matches
         self.TD = TD if feedback == "full" else TD_BINARY
-        self.cs_dim = 6 if blind else 0  # live ball state, given to the critic only
+        self.cs_dim = 6 if hide_ball else 0  # live ball state, given to the critic only
         self.act_dim = self.env.single_action_space.shape[0]
         self.act_low = torch.as_tensor(self.env.single_action_space.low, device=self.dev)
         self.act_high = torch.as_tensor(self.env.single_action_space.high, device=self.dev)
@@ -202,7 +202,7 @@ class MultiAttemptDynEnv:
         return self.u[:, None] if self.u.dim() == 1 else self.u
 
     def critic_state(self):
-        return self.env.ball_state() if self.blind else None
+        return self.env.ball_state() if self.hide_ball else None
 
     def t_frac(self):
         return self.t.float() / self.T_att
