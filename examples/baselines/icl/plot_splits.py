@@ -97,7 +97,6 @@ def main():
                                 (0.12, ref, GREY, "reference oracle trained on everything (test included)")):
             tr, te = load(a, rtr), load(a, rte)
             if len(tr) == 0 or len(te) == 0:
-                ax.text(i + dx, 0.08, "pending", rotation=90, ha="center", va="bottom", fontsize=7, color=col)
                 continue
             x0, x1 = i + dx - 0.07, i + dx + 0.07
             ax.annotate("", xy=(x1, te.mean()), xytext=(x0, tr.mean()),
