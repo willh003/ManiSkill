@@ -175,8 +175,8 @@ def summarize(r, K):
 
 @torch.no_grad()
 def evaluate(agent, E, data, n, full, gamma, motor_sample=None, splits=("test", "train")):
-    if motor_sample is None:
-        motor_sample = hasattr(agent, "logstd") or hasattr(getattr(agent, "m", None), "logstd")
+    if motor_sample is None:  # always evaluate the deterministic (mean) policy
+        motor_sample = False
     agent.eval()
     E.set_precision(1.0)
     res = {}

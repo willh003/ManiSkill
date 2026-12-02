@@ -173,8 +173,8 @@ def act(agent, E, deterministic=False):
 
 @torch.no_grad()
 def rollout_eval(agent, E, u, start):
-    """One K-attempt episode per sub-env; sampled motor actions (a deterministic policy with an exact restore would
-    repeat its own misses identically, and the policy is trained stochastic)."""
+    """One K-attempt episode per sub-env; deterministic (mean) actions. Attempts still differ: the policy conditions on
+    the attempt tokens, and the GPU contact noise varies between attempts."""
     m = len(u)
     idx = torch.arange(m, device=E.dev)
     E.active[:] = False
@@ -195,7 +195,7 @@ def rollout_eval(agent, E, u, start):
             kk = E.k.clamp(max=K - 1)
             e = (uh - E.u).abs() if E.u.dim() == 1 else (uh - E.u).norm(dim=-1)
             uerr_k[st, kk[st]] = e[st]
-        a = agent.dist(mean).sample()
+        a = mean
         k0 = E.k.clone()
         o = E.step(a)
         end = live & o["ended"]

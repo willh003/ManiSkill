@@ -3,8 +3,9 @@
 A success also ends only the attempt (dyn_env continue_on_success): the start state is restored, a token is written
 (final ball-goal offset ~ inside the disc), and the next attempt follows. pass@k (success within k, the training
 metric) is recomputed from the same rollouts.
-Same eval draws (u, start) as ppo_dyn's final eval (EVAL_SEED per region). Writes <run>/perf.json.
-Usage: python eval_perf_dyn.py RUN_DIR [RUN_DIR ...] [--n 2048] [--num_envs 1024]
+Same eval draws (u, start) as ppo_dyn's final eval (EVAL_SEED per region).
+Deterministic (mean action) by default -> <run>/perf_det.json; --stochastic samples actions -> <run>/perf.json.
+Usage: python eval_perf_dyn.py RUN_DIR [RUN_DIR ...] [--n 2048] [--num_envs 1024] [--stochastic]
 """
 import argparse
 import json
@@ -46,8 +47,11 @@ def main():
     p.add_argument("--n", type=int, default=2048)
     p.add_argument("--num_envs", type=int, default=1024)
     p.add_argument("--regions", nargs="+", default=["narrow", "wide", "val", "test"])
-    p.add_argument("--deterministic", action="store_true", help="mean action (no sampling); writes perf_det.json")
+    p.add_argument("--stochastic", action="store_true", help="sample actions (default: mean action); writes perf.json "
+                   "instead of perf_det.json")
+    p.add_argument("--deterministic", action="store_true", help=argparse.SUPPRESS)  # old flag; now the default
     a = p.parse_args()
+    a.deterministic = not a.stochastic
     E = None
     for run in a.runs:
         run = Path(run)

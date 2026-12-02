@@ -73,7 +73,7 @@ def main():
         for _ in range(K * E.T_att + 1):
             live = E.active.clone()
             mean, _ = ag.mean(E.obs, E.t_frac(), E.u_obs, E.tok, E.k)
-            o = E.step(ag.dist(mean).sample())
+            o = E.step(mean)
             img = E.env.render().cpu().numpy()
             for i in live.nonzero().squeeze(1).tolist():
                 if o["ended"][i]:
