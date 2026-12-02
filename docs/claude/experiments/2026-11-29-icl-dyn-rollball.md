@@ -387,3 +387,14 @@ soft for high damping). Runs `icl-res-s{0,1,2}`, Tillicum 551411-551413.
   The correction needed at |u| > .8 is larger than any seen in training (relative to the fixed u=0 base), and an
   additive per-step residual on joint actions does not extrapolate in magnitude; plain ICL appears to shift the strike
   through its own (learned) features more smoothly.
+
+## Sparse-feedback ICL that also sees the damping (launched 2026-12-02, code 1de8424)
+Same as icl-hide (ball hidden after release, binary feedback, continue on success, wide train, 100M, lr 1e-4, init from
+markov-hide-s{s}), plus an observed damping input u_obs = u + sigma * N(0,1), drawn once per episode and constant over
+its attempts (`--u_obs_noise sigma --u_obs_noise_fixed`; appended as the last motor input, zero-init columns):
+- `icl-hide-utrue-s{0,1,2}`: sigma 0 (true u), Tillicum 555136-555139
+- `icl-hide-un01-s{0,1,2}`: sigma 0.1, 555140-555142
+- `icl-hide-un03-s{0,1,2}`: sigma 0.3, 555143-555145
+(u in [-1, 1]; train |u| <= .7; sigma 0.1 is ~7% of the damping, 0.3 ~ 23%.)
+Eval (`logs/eval/chain_uobs_eval.sh`, auto-submitted per run): mean action, true u -> `perf_det.json`; u + 0.1 N(0,1)
+-> `perf_det_un0.1.json` (`eval_perf_dyn.py --u_noise 0.1`).
