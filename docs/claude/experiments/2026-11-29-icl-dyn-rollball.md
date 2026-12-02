@@ -412,3 +412,29 @@ Eval (`logs/eval/chain_uobs_eval.sh`, auto-submitted per run): mean action, true
   - `train_perf{k}` = training success of attempt k.
 - Checked against `eval_perf_dyn.py` on icl-hide-s0. The final eval reproduces its perf@k to within about .01 on wide, val and test.
 - `results.json` written before this change holds stop-at-first-success pass@k, sampled before 2026-12-01.
+
+### 2026-12-02: results, sparse-feedback ICL that also sees the damping
+- Plot: `logs/plots/dyn_rollball_perf_uobs.png` (`plot_dyn.py --view uobs`).
+  - Blue shades, light → dark: training noise σ = 0, .1, .3.
+  - Solid lines: true u at eval. Dashed lines: u + .1·N(0,1) at eval.
+  - Data: `perf_det.json` and `perf_det_un0.1.json` per run.
+- Test perf@k, mean of 3 seeds, for attempts 1–5:
+
+| training σ | eval with true u | eval with noisy u | test retain (true u) |
+|---|---|---|---|
+| 0 | .72 .73 .74 .73 .74 | .69 .70 .69 .69 .69 | ~.91 |
+| .1 | .58 .63 .64 .65 .64 | .56 .62 .64 .63 .62 | ~.85 |
+| .3 | .21 .50 .57 .59 .53 | .21 .49 .58 .59 .52 | ~.80 |
+| ICL, no u input | .01 .25 .44 .49 .48 | | |
+| oracle (K = 1) | .63 | | |
+
+- **Seeing the damping beats both the no-u ICL and the oracle on test.**
+  - With the true damping in training (σ = 0), perf@1 is .72 vs the oracle's .63. This policy saw the train data plus feedback; the oracle saw only the train data.
+  - Feedback barely helps the σ = 0 runs: attempts 1 and 5 are within .02 (.72 → .74).
+- **More training noise means less trust in u at attempt 1 and more search.**
+  - σ = .3: perf@1 .21, rising to .59 at k = 4, still under σ = 0 at every k.
+  - Retention also drops with noise (.91 → .80). Attempt 5 dips for σ = .3 (.59 → .53).
+- **Eval noise of .1 costs almost nothing.**
+  - σ = 0: −.03 to −.05 at each k.
+  - σ = .1 and σ = .3: about 0.
+  - So noise-trained policies are robust to that eval noise, but they pay more for it on clean u than they gain.

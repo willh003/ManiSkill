@@ -69,6 +69,20 @@ HIDE_STYLE = {
     "icl-cont-wide": ("#7fa3d9", ":", "ICL, full ball state + metric feedback (earlier run)"),
     "markov-nou-wide": ("#d9d9d9", ":", "Markov, full ball state + metric feedback (earlier run)"),
 }
+# --view uobs: hidden ball + binary feedback ICL that also gets the damping u as input; training noise on that input
+# sigma in {0, .1, .3} (blue shades light -> dark); solid = true u at eval, dashed = noisy u (u + .1 N(0,1)) at eval.
+# A key "<arm>|<tag>" reads perf_det_<tag>.json instead of perf_det.json.
+UOBS_STYLE = {
+    "icl-hide-utrue": ("#8fb0e0", "-", "ICL + u input, trained on true u; eval true u"),
+    "icl-hide-utrue|un0.1": ("#8fb0e0", "--", "ICL + u input, trained on true u; eval noisy u"),
+    "icl-hide-un01": ("#3f6cb8", "-", "ICL + u input, trained with noise .1; eval true u"),
+    "icl-hide-un01|un0.1": ("#3f6cb8", "--", "ICL + u input, trained with noise .1; eval noisy u"),
+    "icl-hide-un03": ("#0b2b5e", "-", "ICL + u input, trained with noise .3; eval true u"),
+    "icl-hide-un03|un0.1": ("#0b2b5e", "--", "ICL + u input, trained with noise .3; eval noisy u"),
+    "icl-hide": ("#B84A0A", "-", "ICL, no u input"),
+    "markov-hide": ("#a6a6a6", "-", "Markov, no u input"),
+    "privileged-hide": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt)"),
+}
 # --view win: interpolation split (train on |u| windows, val / test in the gaps)
 WIN_STYLE = {
     "icl-cont-win": ("#124690", "-", "ICL (no u input, continue on success)"),
@@ -93,8 +107,10 @@ ALL_STYLE = {
 def load(fname, STYLE):
     runs = {}
     for k in STYLE:
+        arm, _, tag = k.partition("|")
+        fn = fname.replace(".json", f"_{tag}.json") if tag else fname
         # exact seed dirs only (skips superseded *-v0 runs from before the release-detection fix)
-        fs = sorted(f for f in glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{k}-s*" / fname))
+        fs = sorted(f for f in glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{arm}-s*" / fn))
                     if Path(f).parent.name.rsplit("-s", 1)[1].isdigit())
         if not fs and k.startswith("privileged") and fname == "perf.json":  # K = 1 (old results.json evals sampled actions): results.json success == perf@1
             fs = sorted(f for f in glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{k}-s*" / "results.json"))
@@ -113,7 +129,7 @@ def main():
     p.add_argument("--metric", choices=["perf", "pass"], default="perf")
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
-    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2", "hide"], default="main")
+    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2", "hide", "uobs"], default="main")
     p.add_argument("--dist", action="store_true", help="add a second row: final ball-goal distance of attempt k")
     p.add_argument("--exclude", nargs="+", default=[], help="drop these arm keys from the view")
     p.add_argument("--stochastic", action="store_true", help="sampled-action eval (perf.json); default: mean action (perf_det.json)")
@@ -123,6 +139,8 @@ def main():
     REG_ = REG
     if a.view == "hide":
         STYLE = HIDE_STYLE
+    if a.view == "uobs":
+        STYLE = UOBS_STYLE
     if a.view == "far":
         STYLE = FAR_STYLE
     elif a.view == "win":
