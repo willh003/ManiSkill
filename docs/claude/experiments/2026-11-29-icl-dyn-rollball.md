@@ -302,3 +302,33 @@ learning a reusable "hit harder / softer" operator. Now:
 - Runs (Tillicum): `privileged-hide-s{0,1}` (80M, reference), `markov-hide-s{0,1,2}` (no u, 60M; same `--feedback binary`
   so the critic input matches ICL's), then `icl-hide-s{s}` (continue on success, lr 1e-4, 100M, init from markov-hide)
   auto-submitted by `logs/eval/chain_hide_icl.sh`. Code ea80981.
+
+### Results (2026-12-01; perf@k, `logs/plots/dyn_rollball_perf_hide.png`, `plot_dyn.py --view hide`)
+perf@k = success rate of attempt k, all 5 attempts forced, 2048 episodes per region, seed means (ICL/Markov n=3, oracle n=2).
+Evals of markov-hide-s{1,2}, privileged-hide on Tillicum (551036-551045): the local GPU was shared with another project.
+
+| region | ICL, ball hidden + binary | earlier ICL, full obs + metric (icl-cont-wide) | Markov, hidden | oracle K=1, hidden |
+|---|---|---|---|---|
+| train \|u\| <= .7 | .37 .69 .74 .76 .76 | .29 .62 .65 .66 .63 | ~.30 flat | .77 |
+| val .7-.8 | .03 .36 .53 .54 .54 | .04 .42 .46 .46 .46 | ~.04 flat | .61 |
+| test .8-1 | .01 .22 .38 .41 .40 | .02 .32 .36 .36 .34 | ~.02 flat | .50 |
+
+- Hiding the ball and replacing the metric miss with long/left bits did not hurt: ICL still searches and is a bit better
+  from attempt 3 on (test .40 vs .34 at k=5; final distance .18 vs .22 m). Search is slower (attempt 2 test .22 vs .32),
+  consistent with bits giving direction but not magnitude. Seeds vary on test (k=5: .33 / .37 / .50).
+- perf@k plateaus after attempt 3 while pass@k keeps rising (test pass@5 .66). Part of this is strike noise (sampled
+  actions; oracle hits only .50 on test even knowing u), part may be not retaining successes. Retention evals
+  (`eval_perf_dyn.py` now writes `retain` = P(succ k+1 | succ k), `recover` = P(succ k+1 | fail k), and the per-episode
+  success matrix; `--deterministic` = mean action -> `perf_det.json`) launched on Tillicum 551101-551112 for icl-hide and
+  icl-cont-wide, stochastic and deterministic.
+
+### comp2 ICL results (perf@k, `logs/plots/dyn_rollball_perf_comp2.png`, `plot_dyn.py --view comp2`)
+| region | ICL (icl-cont-comp2) | Markov | oracle, band-trained | oracle, all combos |
+|---|---|---|---|---|
+| train \|d\| <= .3 | .14 .35 .37 .38 .38 | ~.11 flat | .53 | .57 |
+| val .3-1 | .08 .24 .27 .28 .25 | ~.07 flat | .50 | .58 |
+| test \|d\| > 1 | .01 .05 .05 .07 .06 | ~.02 flat | .31 | .48 |
+
+ICL learns in-band search but almost none of it transfers to the mismatched corners (test .06 at k=5, vs band-trained
+oracle .31). Even in-band it is far below the oracle: two coupled hidden factors with full-obs feedback are much harder
+to search than one.
