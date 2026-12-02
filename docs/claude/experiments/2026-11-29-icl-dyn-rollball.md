@@ -417,8 +417,6 @@ Eval (`logs/eval/chain_uobs_eval.sh`, auto-submitted per run): mean action, true
 - Plots:
   - `logs/plots/dyn_rollball_perf_uobs.png` (`--view uobs`): sweep over training noise (no u input → σ .3 → .1 → clean u), true u at eval, plus the oracle.
   - `logs/plots/dyn_rollball_perf_uobs_eval.png` (`--view uobs_eval`): σ = .1 runs evaluated with true vs noisy u.
-  - Blue shades, light → dark: training noise σ = 0, .1, .3.
-  - Solid lines: true u at eval. Dashed lines: u + .1·N(0,1) at eval.
   - Data: `perf_det.json` and `perf_det_un0.1.json` per run.
 - Test perf@k, mean of 3 seeds, for attempts 1–5:
 
