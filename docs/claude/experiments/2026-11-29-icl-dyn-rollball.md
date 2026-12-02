@@ -332,3 +332,19 @@ Evals of markov-hide-s{1,2}, privileged-hide on Tillicum (551036-551045): the lo
 ICL learns in-band search but almost none of it transfers to the mismatched corners (test .06 at k=5, vs band-trained
 oracle .31). Even in-band it is far below the oracle: two coupled hidden factors with full-obs feedback are much harder
 to search than one.
+
+### Retention (2026-12-01; Tillicum 551101-551112, seed means n=3, attempts 2-5 averaged)
+retain = P(success at k+1 | success at k); recover = P(success at k+1 | fail at k). "det" = mean action (`perf_det.json`).
+
+| arm | region | retain, sampled | retain, det | recover, sampled | perf@5 sampled / det | pass@5 |
+|---|---|---|---|---|---|---|
+| icl-hide | train | .81 | .92 | .62 | .76 / .87 | .96 |
+| icl-hide | test | .60 | .78 | .27 | .40 / .48 | .65 |
+| icl-cont-wide (full obs) | train | .79 | .88 | .50 | .65 / .73 | .84 |
+| icl-cont-wide (full obs) | test | .59 | .73 | .26 | .35 / .43 | .60 |
+
+- Most of the perf@k vs pass@k gap is action sampling: with the mean action retention rises .60 -> .78 on test and
+  perf@5 .40 -> .48 (the u-aware oracle's single attempt is .50). The remaining ~20% of test successes followed by a miss
+  is either physics noise on marginal hits or the policy moving off a success; not yet separated (would need replaying the
+  successful action sequence).
+- Hidden-ball ICL retains and recovers at least as well as the full-obs ICL.
