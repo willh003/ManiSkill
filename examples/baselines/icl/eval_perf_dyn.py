@@ -72,7 +72,8 @@ def main():
             from mani_skill.envs.tasks.tabletop.roll_ball_dyn import CURVE
             E.env.curve = CURVE
         agent = DynAgent(ra["agent"], E.obs_dim, E.act_dim, E.TD, K, u_slot=not ra.get("no_u_slot", False),
-                         u_input=ra.get("u_obs_noise") is not None, P=P, cs_dim=E.cs_dim).to(E.dev)
+                         u_input=ra.get("u_obs_noise") is not None, P=P, cs_dim=E.cs_dim,
+                         residual=ra.get("residual_base") is not None, base_u=ra.get("base_u", 0.0)).to(E.dev)
         agent.load_state_dict(sd["agent"])
         agent.eval()
         torch.manual_seed(0)

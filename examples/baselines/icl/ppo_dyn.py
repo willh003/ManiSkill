@@ -4,6 +4,10 @@ Agents (one network each, all weights trained by PPO; --init_from warm starts, t
   privileged  theta slot = true u (the reference 'theta-aware' policy; also the motor warm start)
   markov      theta slot = 0 (no memory: one strike for every u)
   icl         theta slot = u_hat = theta_head([TFEnc(tokens), k/K]); feat also fed to the policy; aux MSE(u_hat, u)
+  --residual_base CKPT (markov/icl, --no_u_slot): a = a_base + motor([obs, t, feat, a_base]), where a_base is the FROZEN
+              motor of a privileged (u-aware) run evaluated at a fixed nominal u (--base_u, default 0, the middle of the
+              train range), never the true u. The learned part is an explicit per-step correction ("harder / softer than
+              the nominal strike") conditioned on the attempt history.
 Policy: Gaussian MLP on [obs (incl. goal), theta slot (1), t/T_att, feat (icl)]. The leading columns match across
 agents, so privileged -> markov -> icl warm starts copy the first layer and zero-pad new columns (same behaviour at init).
 Critic (asymmetric): [obs, u, t/T_att, k/K, tokens].
@@ -38,8 +42,16 @@ def ramp(step, r):
 
 
 class DynAgent(nn.Module):
-    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5, u_slot=True, u_input=False, P=1, cs_dim=0):
+    def __init__(self, agent, obs_dim, act_dim, td, K, logstd_init=-0.5, u_slot=True, u_input=False, P=1, cs_dim=0,
+                 residual=False, base_u=0.0):
         super().__init__()
+        # residual: frozen u-aware base motor at a fixed nominal u; the motor below outputs a correction to its action
+        self.residual = residual
+        assert not residual or (agent in ("markov", "icl") and not u_slot and not u_input)
+        if residual:
+            self.base = mlp(obs_dim + P + 1, act_dim, out_std=0.01 * np.sqrt(2))  # same shape as a privileged motor
+            self.base.requires_grad_(False)
+            self.register_buffer("base_u", torch.full((P,), float(base_u)))
         # P hidden factors: u is (n,) for P = 1 (all original runs, unchanged shapes), (n, P) otherwise
         self.agent, self.K, self.u_slot, self.u_input, self.P = agent, K, u_slot, u_input, P
         assert not u_input or (agent == "icl" and not u_slot)
@@ -51,8 +63,8 @@ class DynAgent(nn.Module):
             self.feat_dim = 0
         # u_slot=False: no theta input at all (motor sees [obs, t, feat]); theta_head becomes a detached probe
         # u_input (icl, no u slot): an observed (noisy in training) u appended as the LAST motor input
-        self.motor = mlp(obs_dim + (P + 1 if u_slot else 1) + self.feat_dim + P * int(u_input), act_dim,
-                         out_std=0.01 * np.sqrt(2))
+        self.motor = mlp(obs_dim + (P + 1 if u_slot else 1) + self.feat_dim + P * int(u_input) + act_dim * int(residual),
+                         act_dim, out_std=0.01 * np.sqrt(2))
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
         # cs_dim: live ball state appended LAST to the critic input (--hide_ball; the critic is training-only)
         self.cs_dim = cs_dim
@@ -72,6 +84,14 @@ class DynAgent(nn.Module):
 
     def mean(self, obs, tfrac, u=None, tok=None, k=None):
         """Returns (action mean, u_hat or None)."""
+        if self.residual:
+            with torch.no_grad():
+                ab = self.base(torch.cat([obs, self.base_u.expand(len(obs), -1), tfrac[:, None]], -1))
+            if self.agent == "markov":
+                return ab + self.motor(torch.cat([obs, tfrac[:, None], ab], -1)), None
+            f = self.feat(tok, k)
+            uh = self.sq(self.theta_head(f.detach()))  # probe only
+            return ab + self.motor(torch.cat([obs, tfrac[:, None], f, ab], -1)), uh
         if self.agent == "privileged":
             return self.motor(torch.cat([obs, self.col(u), tfrac[:, None]], -1)), None
         if not self.u_slot:
@@ -142,6 +162,10 @@ def parse():
                    help="training only: sample goal y in [this, -0.3] instead of [-0.6, -0.3] (farther goals need harder "
                         "strikes, so the train u range covers the release speeds the test u range needs); evals keep "
                         "the default goals")
+    p.add_argument("--residual_base", default=None,
+                   help="checkpoint of a privileged (u-aware) run, train region only: frozen base action at --base_u; "
+                        "the policy learns a residual on top (needs --no_u_slot). logstd starts at the base's")
+    p.add_argument("--base_u", type=float, default=0.0, help="nominal u fed to the frozen base (never the true u)")
     p.add_argument("--eval_every", type=int, default=100)
     p.add_argument("--eval_n", type=int, default=512)
     p.add_argument("--eval_regions", nargs="+", default=None, help="default: val, or <split>_val for <split>_train")
@@ -272,7 +296,16 @@ def main():
         E.env.curve = args.curve
     dev = E.dev
     agent = DynAgent(args.agent, E.obs_dim, E.act_dim, E.TD, args.K, u_slot=not args.no_u_slot,
-                     u_input=args.u_obs_noise is not None, P=P, cs_dim=E.cs_dim).to(dev)
+                     u_input=args.u_obs_noise is not None, P=P, cs_dim=E.cs_dim,
+                     residual=args.residual_base is not None, base_u=args.base_u).to(dev)
+    if args.residual_base:
+        sd = torch.load(args.residual_base, map_location=dev)
+        sa = sd.get("args", {})
+        assert sa.get("agent") == "privileged" and hidden_dim(sa.get("train_region")) == P, sa
+        print(f"residual base {args.residual_base}: train_region={sa.get('train_region')} base_u={args.base_u}")
+        agent.base.load_state_dict({k[len("motor."):]: v for k, v in sd["agent"].items() if k.startswith("motor.")})
+        with torch.no_grad():
+            agent.logstd.copy_(sd["agent"]["logstd"])
     if args.init_from:
         sd = torch.load(args.init_from, map_location=dev)
         sa = sd.get("args", {})
@@ -300,8 +333,8 @@ def main():
         print(f"init_from: copied {len(cp)}, partial {part}, skipped {[k for k in sd['agent'] if k not in cp + part]}")
     critic_p = list(agent.critic.parameters())
     probe = args.no_u_slot and args.agent == "icl"
-    actor_p = [p_ for n_, p_ in agent.named_parameters()
-               if not n_.startswith("critic.") and not (probe and n_.startswith("theta_head."))]
+    actor_p = [p_ for n_, p_ in agent.named_parameters() if p_.requires_grad
+               and not n_.startswith("critic.") and not (probe and n_.startswith("theta_head."))]
     groups = [dict(params=critic_p), dict(params=actor_p)]
     if probe:
         groups.append(dict(params=list(agent.theta_head.parameters())))
