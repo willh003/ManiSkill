@@ -50,6 +50,8 @@ def main():
     p.add_argument("--u_noise", type=float, default=0.0,
                    help="u-input runs: observed u = u + u_noise * N(0,1), drawn once per episode (default 0 = true u); "
                         "writes perf_det_un<u_noise>.json")
+    p.add_argument("--u_bias", type=float, default=0.0,
+                   help="u-input runs: constant offset added to the observed u (with --u_noise); writes perf_det_ub<u_bias>.json")
     p.add_argument("--stochastic", action="store_true", help="sample actions (default: mean action); writes perf.json "
                    "instead of perf_det.json")
     p.add_argument("--deterministic", action="store_true", help=argparse.SUPPRESS)  # old flag; now the default
@@ -69,7 +71,7 @@ def main():
             E = MultiAttemptDynEnv(a.num_envs, K, ra["T_att"], ra["gamma"], seed=0, hidden_dim=P, hide_ball=hb, feedback=fbk)
             E.continue_on_success = True
             E.set_precision(1.0)
-        E.u_obs_noise, E.u_obs_noise_fixed = a.u_noise, True
+        E.u_obs_noise, E.u_obs_noise_fixed, E.u_obs_bias = a.u_noise, True, a.u_bias
         if ra.get("curve") is not None:
             E.env.curve = ra["curve"]
         else:
@@ -106,7 +108,8 @@ def main():
                   f"retain {[round(x, 3) for x in out[reg]['retain']]} recover {[round(x, 3) for x in out[reg]['recover']]}",
                   flush=True)
         json.dump(dict(n=a.n, deterministic=a.deterministic, results=out),
-                  open(run / (("perf_det" if a.deterministic else "perf") + (f"_un{a.u_noise:g}" if a.u_noise else "") + ".json"), "w"))
+                  open(run / (("perf_det" if a.deterministic else "perf") + (f"_un{a.u_noise:g}" if a.u_noise else "")
+                             + (f"_ub{a.u_bias:g}" if a.u_bias else "") + ".json"), "w"))
 
 
 if __name__ == "__main__":
