@@ -78,12 +78,10 @@ UOBS_STYLE = {
     "icl-hide-un03": ("#7fa3d9", "-", "ICL + u input, training noise sigma = .3"),
     "icl-hide-un01": ("#3f6cb8", "-", "ICL + u input, training noise sigma = .1"),
     "icl-hide-utrue": ("#124690", "-", "ICL + u input, clean u in training"),
-    "privileged-hide": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt)"),
 }
 UOBS_EVAL_STYLE = {
     "icl-hide-un01": ("#124690", "-", "ICL + u input (training noise .1), eval with true u"),
     "icl-hide-un01|un0.1": ("#124690", "--", "ICL + u input (training noise .1), eval with noisy u (u + .1 N(0,1))"),
-    "privileged-hide": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt)"),
 }
 # --view win: interpolation split (train on |u| windows, val / test in the gaps)
 WIN_STYLE = {
