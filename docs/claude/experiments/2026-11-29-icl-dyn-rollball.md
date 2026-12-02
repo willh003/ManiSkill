@@ -353,3 +353,22 @@ retain = P(success at k+1 | success at k); recover = P(success at k+1 | fail at 
 All evals use the mean action (user request). `eval_perf_dyn.py` default -> `perf_det.json` (`--stochastic` -> `perf.json`),
 `plot_dyn.py` reads `perf_det.json` by default; `ppo_dyn` final eval (`results.json`) is mean-action for runs from this
 commit on (older `results.json` were sampled). Mean-action evals of the existing hide / full-obs / comp2 arms: Tillicum 551355-551372.
+
+### Mean-action results (perf@k, `logs/plots/dyn_rollball_perf_{hide,comp2}.png`, `dyn_rollball_splits.png`)
+| test region | k=1 | 2 | 3 | 4 | 5 | oracle K=1 (train-region trained) |
+|---|---|---|---|---|---|---|
+| icl-hide (ball hidden + binary), test .8-1 | .01 | .25 | .44 | .49 | .48 | .63 |
+| icl-cont-wide (full obs), test | .02 | .39 | .45 | .46 | .43 | (.50 full-obs oracle) |
+| markov-hide, test | .01 | .01 | .01 | .01 | .01 | |
+| icl-cont-comp2, comp_test | .01 | .05 | .06 | .06 | .05 | .35 (all-combos oracle .59) |
+
+Train region (wide): icl-hide .38 -> .87 vs oracle .88. Split overview oracle drops (mean action): extrapolation -0.28
+(reference -0.15), windows -0.03, winA +0.01, winB -0.09, decel×curve 0.4 -0.20 (ref -0.08), comp2 -0.26 (ref -0.06).
+
+## Residual ICL on a frozen u-aware oracle (launched 2026-12-01, code 402a8a0)
+a = a_base + pi([obs, t, TFEnc(history), a_base]); a_base = privileged-hide-s{s%2} motor (frozen, trained on wide only)
+evaluated at a fixed nominal u = 0 (`--base_u`), never the true u, so the learned part is an explicit "harder / softer
+than nominal" correction from the history. Same setup as icl-hide (ball hidden after release, binary feedback, continue on
+success, 100M, lr 1e-4, precision 1 from the start); residual net and critic from scratch (critic warmup 20 iters), logstd
+from the base. Zero-residual start (smoke test, 256 episodes): narrow .66, wide .27, val 0, test 0 (nominal strike too
+soft for high damping). Runs `icl-res-s{0,1,2}`, Tillicum 551411-551413.
