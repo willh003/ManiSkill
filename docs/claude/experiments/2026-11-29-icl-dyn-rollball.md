@@ -348,3 +348,8 @@ retain = P(success at k+1 | success at k); recover = P(success at k+1 | fail at 
   is either physics noise on marginal hits or the policy moving off a success; not yet separated (would need replaying the
   successful action sequence).
 - Hidden-ball ICL retains and recovers at least as well as the full-obs ICL.
+
+## Evaluation is deterministic from now on (2026-12-01)
+All evals use the mean action (user request). `eval_perf_dyn.py` default -> `perf_det.json` (`--stochastic` -> `perf.json`),
+`plot_dyn.py` reads `perf_det.json` by default; `ppo_dyn` final eval (`results.json`) is mean-action for runs from this
+commit on (older `results.json` were sampled). Mean-action evals of the existing hide / full-obs / comp2 arms: Tillicum 551355-551372.
