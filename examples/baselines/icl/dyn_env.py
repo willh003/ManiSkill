@@ -107,6 +107,7 @@ class MultiAttemptDynEnv:
         self.continue_on_success = False
         # observed damping u_obs = u + sigma * N(0,1), sigma ~ U(0, u_obs_noise) drawn once per episode (0 = clean, eval)
         self.u_obs_noise = 0.0
+        self.u_obs_noise_fixed = False  # True: sigma = u_obs_noise exactly (not U(0, u_obs_noise))
         self.u_obs = torch.zeros(us, device=dev)
 
     # ------------------------------------------------------------------ episodes
@@ -126,7 +127,8 @@ class MultiAttemptDynEnv:
 
     def _set_u_obs(self, idx):
         m = len(idx)
-        sig = self.u_obs_noise * torch.rand(m, *([1] * (self.u.dim() - 1)), device=self.dev)
+        sig = self.u_obs_noise * (torch.ones if self.u_obs_noise_fixed else torch.rand)(
+            m, *([1] * (self.u.dim() - 1)), device=self.dev)
         self.u_obs[idx] = self.u[idx] + sig * torch.randn_like(self.u[idx])
 
     def begin(self, idx, u, start=None):

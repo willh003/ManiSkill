@@ -145,6 +145,8 @@ def parse():
     p.add_argument("--u_obs_noise", type=float, default=None,
                    help="icl --no_u_slot only: also give the policy an observed u = u + sigma*N(0,1), sigma ~ U(0, this) "
                         "per episode in training; evaluation always uses the clean u")
+    p.add_argument("--u_obs_noise_fixed", action="store_true",
+                   help="with --u_obs_noise s: training noise sigma is exactly s (default: sigma ~ U(0, s) per episode)")
     p.add_argument("--continue_on_success", action="store_true",
                    help="training episodes always run all K attempts: a success pays its bonus, then the start state is "
                         "restored (token written) like a failure; done only after attempt K. Periodic/final evals in "
@@ -289,6 +291,7 @@ def main():
     E = MultiAttemptDynEnv(args.num_envs, args.K, args.T_att, args.gamma, shaping=args.shaping, seed=args.seed, hidden_dim=P,
                            hide_ball=args.hide_ball, feedback=args.feedback)
     E.u_obs_noise = args.u_obs_noise or 0.0
+    E.u_obs_noise_fixed = args.u_obs_noise_fixed
     E.continue_on_success = args.continue_on_success
     if args.train_goal_y_lo is not None:
         E.env.goal_y_lo = args.train_goal_y_lo
