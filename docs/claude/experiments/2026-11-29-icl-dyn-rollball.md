@@ -398,3 +398,17 @@ its attempts (`--u_obs_noise sigma --u_obs_noise_fixed`; appended as the last mo
 (u in [-1, 1]; train |u| <= .7; sigma 0.1 is ~7% of the damping, 0.3 ~ 23%.)
 Eval (`logs/eval/chain_uobs_eval.sh`, auto-submitted per run): mean action, true u -> `perf_det.json`; u + 0.1 N(0,1)
 -> `perf_det_un0.1.json` (`eval_perf_dyn.py --u_noise 0.1`).
+
+### 2026-12-02: training defaults to forced continuation, in-training evals report perf@k
+- `ppo_dyn.py` now always runs all K attempts in training. A success pays its bonus, then the start state is restored and the episode continues, so the policy has to learn to retain a success. Before this change it needed `--continue_on_success`, which every hide-ball ICL run already used. `--stop_on_success` gives the old mode, and the old flag is accepted and ignored.
+- The periodic and final evals (`results.json`) force all K attempts and use the mean action. They report:
+  - `perf_at_k` (headline);
+  - `success_within` (pass@k);
+  - `retain` / `recover` / `retain_any`, with the same definitions as in `eval_perf_dyn.py`.
+- Metric logs:
+  - `eval/<reg>/first` = perf@1;
+  - `eval/<reg>/last` = perf@K;
+  - `eval/<reg>/success` = pass@K;
+  - `train_perf{k}` = training success of attempt k.
+- Checked against `eval_perf_dyn.py` on icl-hide-s0. The final eval reproduces its perf@k to within about .01 on wide, val and test.
+- `results.json` written before this change holds stop-at-first-success pass@k, sampled before 2026-12-01.

@@ -147,10 +147,12 @@ def parse():
                         "per episode in training; evaluation always uses the clean u")
     p.add_argument("--u_obs_noise_fixed", action="store_true",
                    help="with --u_obs_noise s: training noise sigma is exactly s (default: sigma ~ U(0, s) per episode)")
-    p.add_argument("--continue_on_success", action="store_true",
-                   help="training episodes always run all K attempts: a success pays its bonus, then the start state is "
-                        "restored (token written) like a failure; done only after attempt K. Periodic/final evals in "
-                        "ppo_dyn keep the standard mode (use eval_perf_dyn.py for perf@k)")
+    p.add_argument("--stop_on_success", action="store_true",
+                   help="old training mode: a success ends the episode. Default: training episodes always run all K "
+                        "attempts (a success pays its bonus, then the start state is restored and a token written like a "
+                        "failure; done only after attempt K), so the policy must learn to retain a success. Evals always "
+                        "force all K attempts and report perf@k")
+    p.add_argument("--continue_on_success", action="store_true", help=argparse.SUPPRESS)  # old flag; now the default
     p.add_argument("--hide_ball", action="store_true",
                    help="the policy sees the ball live until the release and frozen at its release-time state after "
                         "it (never sees it roll); the critic still gets the live ball state")
@@ -207,7 +209,8 @@ def rollout_eval(agent, E, u, start):
     E.begin(idx, u, start)
     E.active[m:] = False
     K = E.K
-    attempt_of = torch.full((E.n,), K + 1.0, device=E.dev)
+    attempt_of = torch.full((E.n,), K + 1.0, device=E.dev)  # first successful attempt
+    succ_k = torch.zeros(E.n, K, device=E.dev)  # success of attempt k itself (all K attempts are forced)
     dist_k = torch.full((E.n, K), float("nan"), device=E.dev)  # final ball-goal distance of attempt k
     rel_k = torch.full((E.n, K), float("nan"), device=E.dev)
     uerr_k = torch.full((E.n, K), float("nan"), device=E.dev)  # |u_hat - u| at the start of attempt k (icl)
@@ -228,13 +231,16 @@ def rollout_eval(agent, E, u, start):
         ei = end.nonzero().squeeze(1)
         dist_k[ei, k0[ei]] = o["dist"][ei]
         rel_k[ei, k0[ei]] = o["release"][ei]
-        attempt_of = torch.where(live & o["success"], k0 + 1.0, attempt_of)
+        sc = live & o["success"]
+        attempt_of = torch.where(sc & (attempt_of > K), k0 + 1.0, attempt_of)
+        si = sc.nonzero().squeeze(1)
+        succ_k[si, k0[si]] = 1.0
         n_to += (live & o["timeout"]).float()
         n_off += (live & o["off"]).float()
         if not E.active.any():
             break
     sl = slice(0, m)
-    return dict(attempt_of=attempt_of[sl], dist_k=dist_k[sl], rel_k=rel_k[sl], uerr_k=uerr_k[sl], n_to=n_to[sl],
+    return dict(attempt_of=attempt_of[sl], succ_k=succ_k[sl], dist_k=dist_k[sl], rel_k=rel_k[sl], uerr_k=uerr_k[sl], n_to=n_to[sl],
                 n_off=n_off[sl], u=u)
 
 
@@ -242,7 +248,14 @@ def summarize(r, K):
     a = r["attempt_of"]
     nanmean = lambda x: [float(v) for v in torch.nanmean(x, 0).tolist()]
     att = a.clamp(max=K).sum().clamp(min=1)
-    out = dict(success_within=[(a <= k).float().mean().item() for k in range(1, K + 1)],
+    s = r["succ_k"]
+    prev_any = s.cumsum(1).clamp(max=1)
+    cond = lambda m, nxt: (nxt[m].mean().item() if m.any() else float("nan"))  # noqa: E731
+    out = dict(perf_at_k=s.mean(0).tolist(),  # success rate of attempt k itself (the headline metric)
+               success_within=[(a <= k).float().mean().item() for k in range(1, K + 1)],  # pass@k
+               retain=[cond(s[:, k] > 0, s[:, k + 1]) for k in range(K - 1)],  # P(succ k+1 | succ k)
+               recover=[cond(s[:, k] == 0, s[:, k + 1]) for k in range(K - 1)],  # P(succ k+1 | fail k)
+               retain_any=[cond(prev_any[:, k] > 0, s[:, k + 1]) for k in range(K - 1)],
                mean_attempts=a.mean().item(), dist_by_attempt=nanmean(r["dist_k"]), release_by_attempt=nanmean(r["rel_k"]),
                uerr_by_attempt=nanmean(r["uerr_k"]), timeout_rate=(r["n_to"].sum() / att).item(),
                off_rate=(r["n_off"].sum() / att).item())
@@ -265,7 +278,7 @@ def evaluate(agent, E, n, regions):
     agent.eval()
     E.set_precision(1.0)
     noise, E.u_obs_noise = E.u_obs_noise, 0.0  # evaluation always sees the clean u
-    cont, E.continue_on_success = E.continue_on_success, False  # standard (stop at first success) eval
+    cont, E.continue_on_success = E.continue_on_success, True  # perf@k: every episode runs all K attempts
     gylo, E.env.goal_y_lo = E.env.goal_y_lo, GOAL_Y_LO  # evaluation always uses the default goal range
     res = {}
     for reg in regions:
@@ -292,7 +305,7 @@ def main():
                            hide_ball=args.hide_ball, feedback=args.feedback)
     E.u_obs_noise = args.u_obs_noise or 0.0
     E.u_obs_noise_fixed = args.u_obs_noise_fixed
-    E.continue_on_success = args.continue_on_success
+    E.continue_on_success = not args.stop_on_success
     if args.train_goal_y_lo is not None:
         E.env.goal_y_lo = args.train_goal_y_lo
     if args.curve is not None:
@@ -379,7 +392,8 @@ def main():
         E.begin(torch.arange(n, device=dev), sample_u(args.train_region, n, dev))
 
     t_start, t_ck = time.time(), time.time()
-    zero_stats = lambda: dict(ep=0, succ=0.0, att=0.0, ends=0, asucc=0.0, dist=0.0, to=0.0, off=0.0)
+    zero_stats = lambda: dict(ep=0, succ=0.0, att=0.0, ends=0, asucc=0.0, dist=0.0, to=0.0, off=0.0,
+                              ends_k=torch.zeros(args.K, device=dev), succ_k=torch.zeros(args.K, device=dev))
     stats = zero_stats()
     if it0 < n_iters:
         restart_training()
@@ -414,6 +428,9 @@ def main():
             en = o["ended"]
             stats["ends"] += en.sum().item()
             stats["asucc"] += o["success"].sum().item()
+            kb = k_before.clamp(max=args.K - 1)
+            stats["ends_k"].index_add_(0, kb[en], torch.ones_like(kb[en], dtype=torch.float))
+            stats["succ_k"].index_add_(0, kb[en], o["success"][en].float())
             stats["dist"] += o["dist"][en].sum().item()
             stats["to"] += o["timeout"].sum().item()
             stats["off"] += o["off"].sum().item()
@@ -482,6 +499,8 @@ def main():
             if stats["ep"]:
                 m.update(train_success=stats["succ"] / stats["ep"], train_mean_attempts=stats["att"] / stats["ep"])
             if stats["ends"]:
+                pk = (stats["succ_k"] / stats["ends_k"].clamp(min=1)).tolist()  # training perf@k (per attempt index)
+                m.update({f"train_perf{k + 1}": v for k, v in enumerate(pk) if stats["ends_k"][k] > 0})
                 m.update(train_attempt_success=stats["asucc"] / stats["ends"],
                          train_final_dist=stats["dist"] / stats["ends"], train_timeout_frac=stats["to"] / stats["ends"],
                          train_off_frac=stats["off"] / stats["ends"])
@@ -489,12 +508,13 @@ def main():
             if it1 % args.eval_every == 0 or it1 == n_iters:
                 ev = evaluate(agent, E, args.eval_n, args.eval_regions)
                 for reg, r in ev.items():
-                    m[f"eval/{reg}/first"] = r["success_within"][0]
-                    m[f"eval/{reg}/success"] = r["success_within"][-1]
+                    m[f"eval/{reg}/first"] = r["perf_at_k"][0]
+                    m[f"eval/{reg}/last"] = r["perf_at_k"][-1]  # perf@K
+                    m[f"eval/{reg}/success"] = r["success_within"][-1]  # pass@K
                     m[f"eval/{reg}/dist1"] = r["dist_by_attempt"][0]
                 restart_training()
             run.log(gstep, m)
-            msg = (f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} succ {m.get('train_success', float('nan')):.3f} "
+            msg = (f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} perf1 {m.get('train_perf1', float('nan')):.3f} perfK {m.get(f'train_perf{args.K}', float('nan')):.3f} "
                    f"att {m.get('train_mean_attempts', float('nan')):.2f} dist {m.get('train_final_dist', float('nan')):.3f} "
                    f"to {m.get('train_timeout_frac', float('nan')):.2f} off {m.get('train_off_frac', float('nan')):.2f} "
                    f"aux {m['aux_mse']:.3f} prec {m['precision']:.2f} kl {m['approx_kl']:.3f} gpu {m['gpu_peak_gb']:.1f}G "
@@ -523,7 +543,8 @@ def main():
                                         K=args.K, T_att=args.T_att, seed=args.seed, steps=gstep, results=res))
     for reg in regions:
         r = res[reg]
-        print(f"[final] {reg}: within {[round(x, 3) for x in r['success_within']]} "
+        print(f"[final] {reg}: perf@k {[round(x, 3) for x in r['perf_at_k']]} "
+              f"within {[round(x, 3) for x in r['success_within']]} retain {[round(x, 3) for x in r['retain']]} "
               f"dist {[round(x, 3) for x in r['dist_by_attempt']]} uerr {[round(x, 2) for x in r['uerr_by_attempt']]} "
               f"to {r['timeout_rate']:.2f} off {r['off_rate']:.2f}", flush=True)
     print(f"done in {time.time() - t_start:.0f}s", flush=True)
