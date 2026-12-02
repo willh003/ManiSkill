@@ -60,6 +60,14 @@ COMP_STYLE = {"icl-cont-comp": ("#124690", "-", "ICL (no u input, continue on su
               "markov-comp": ("#a6a6a6", "-", "Markov (no u input)"),
               "privileged-comp": ("#E97BA4", "--", "u-aware oracle (true u1, u2; 1 attempt), trained on |u1-u2| <= .5"),
               "privileged-compall": ("#f2b5cc", ":", "u-aware oracle trained on every (u1, u2) (reference, sees test combos)")}
+# --view hide: ball hidden after the release + binary feedback (long/left/success), extrapolation split, vs full-obs arms
+HIDE_STYLE = {
+    "icl-hide": ("#124690", "-", "ICL, ball hidden after release + binary feedback"),
+    "markov-hide": ("#a6a6a6", "-", "Markov, ball hidden after release + binary feedback"),
+    "privileged-hide": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt), ball hidden after release"),
+    "icl-cont-wide": ("#7fa3d9", ":", "ICL, full ball state + metric feedback (earlier run)"),
+    "markov-nou-wide": ("#d9d9d9", ":", "Markov, full ball state + metric feedback (earlier run)"),
+}
 # --view win: interpolation split (train on |u| windows, val / test in the gaps)
 WIN_STYLE = {
     "icl-cont-win": ("#124690", "-", "ICL (no u input, continue on success)"),
@@ -97,11 +105,13 @@ def main():
     p.add_argument("--metric", choices=["perf", "pass"], default="perf")
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
-    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2"], default="main")
+    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2", "hide"], default="main")
     p.add_argument("--arms", nargs="+", default=None, help="only these arm keys, e.g. icl-cont-wide markov-nou-wide")
     a = p.parse_args()
     STYLE = ALL_STYLE if a.all else MAIN_STYLE
     REG_ = REG
+    if a.view == "hide":
+        STYLE = HIDE_STYLE
     if a.view == "far":
         STYLE = FAR_STYLE
     elif a.view == "win":
