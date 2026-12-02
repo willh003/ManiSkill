@@ -95,6 +95,13 @@ def load(fname, STYLE):
         # exact seed dirs only (skips superseded *-v0 runs from before the release-detection fix)
         fs = sorted(f for f in glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{k}-s*" / fname))
                     if Path(f).parent.name.rsplit("-s", 1)[1].isdigit())
+        if not fs and k.startswith("privileged") and fname == "perf.json":  # K = 1: results.json success == perf@1
+            fs = sorted(f for f in glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{k}-s*" / "results.json"))
+                        if Path(f).parent.name.rsplit("-s", 1)[1].isdigit())
+            if fs:
+                runs[k] = [{g: dict(v, perf_at_k=v["success_within"]) for g, v in json.load(open(f))["results"].items()}
+                           for f in fs]
+                continue
         if fs:
             runs[k] = [json.load(open(f))["results"] for f in fs]
     return runs
