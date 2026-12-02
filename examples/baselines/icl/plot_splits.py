@@ -6,7 +6,7 @@ Row 2: success of the u-aware oracle (K = 1) on the split's train region and tes
   - a reference oracle trained on everything, test region included (grey): privileged-all (|u| in [0, 1]) for one-factor
     splits, privileged-compall / comp2all for two-factor splits. The reference's own drop = how much harder the test
     region is; the gap between the two test points = what the held-out region costs.
-Seed means (small dots = seeds). Reads perf.json (eval_perf_dyn) or results.json. Writes logs/plots/dyn_rollball_splits.png
+Seed means (small dots = seeds). Reads perf_det.json (eval_perf_dyn, mean action). Writes logs/plots/dyn_rollball_splits.png
 """
 import glob
 import json
@@ -39,7 +39,7 @@ SPLITS = [
 def load(arm, reg):
     vals = []
     for f in sorted(glob.glob(str(LOG_ROOT / "runs" / f"dyn-rollball-{arm}-s[0-9]"))):
-        for fn, key in (("perf.json", "perf_at_k"), ("results.json", "success_within")):
+        for fn, key in (("perf_det.json", "perf_at_k"),):  # mean-action evals only
             try:
                 r = json.load(open(f"{f}/{fn}"))["results"]
             except (FileNotFoundError, KeyError):
