@@ -114,6 +114,8 @@ def main():
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
     p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2", "hide"], default="main")
+    p.add_argument("--dist", action="store_true", help="add a second row: final ball-goal distance of attempt k")
+    p.add_argument("--exclude", nargs="+", default=[], help="drop these arm keys from the view")
     p.add_argument("--stochastic", action="store_true", help="sampled-action eval (perf.json); default: mean action (perf_det.json)")
     p.add_argument("--arms", nargs="+", default=None, help="only these arm keys, e.g. icl-cont-wide markov-nou-wide")
     a = p.parse_args()
@@ -133,13 +135,15 @@ def main():
     elif a.view in ("winA", "winB"):
         STYLE = WINA_STYLE if a.view == "winA" else WINB_STYLE
         REG_ = [f"{a.view}_{r}" for r in ("train", "val", "test")]
+    STYLE = {k: v for k, v in STYLE.items() if k not in a.exclude}
     if a.arms:
         STYLE = {k: v for k, v in {**ALL_STYLE, **MAIN_STYLE}.items() if k in a.arms}
     a.out = a.out or str(LOG_ROOT / "plots" / (f"dyn_rollball_{a.metric}{'_all' if a.all else ''}{'' if a.view == 'main' else '_' + a.view}{'_stoch' if a.stochastic else ''}.png"))
     key = "perf_at_k" if a.metric == "perf" else "success_within"
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
     runs = load(("perf.json" if a.stochastic else "perf_det.json") if a.metric == "perf" else "results.json", STYLE)
-    fig, axs = plt.subplots(2, len(REG_), figsize=(3.4 * max(len(REG_), 4), 6.2), squeeze=False)
+    nr = 2 if a.dist else 1
+    fig, axs = plt.subplots(nr, len(REG_), figsize=(3.4 * max(len(REG_), 4), 6.2 if a.dist else 3.9), squeeze=False)
     summary = {}
     for j, reg in enumerate(REG_):
         for k, (col, ls, lab) in STYLE.items():
@@ -158,21 +162,24 @@ def main():
             axs[0, j].plot(x, m, marker="o", ms=3, color=col, ls=ls, label=lab_)
             if len(w) > 1:
                 axs[0, j].fill_between(x, w.min(0), w.max(0), color=col, alpha=0.12, lw=0)
-            axs[1, j].plot(x, np.nanmean(dk, 0), marker="o", ms=3, color=col, ls=ls)
+            if a.dist:
+                axs[1, j].plot(x, np.nanmean(dk, 0), marker="o", ms=3, color=col, ls=ls)
             summary[f"{reg}/{k}"] = dict(n=len(rs), **{key: [float(v) for v in m]},
                                          dist_by_attempt=[float(v) for v in np.nanmean(dk, 0)])
         axs[0, j].set_title(TITLE[reg])
         axs[0, j].set_ylim(0, 1.02)
-        axs[1, j].set_xlabel("attempt k")
-        axs[1, j].set_ylim(bottom=0)
-        for i in range(2):
+        axs[nr - 1, j].set_xlabel("attempt k")
+        if a.dist:
+            axs[1, j].set_ylim(bottom=0)
+        for i in range(nr):
             axs[i, j].grid(alpha=0.3)
             axs[i, j].set_xticks(range(1, 6))
     axs[0, 0].set_ylabel(("perf@k: success rate of attempt k" + ("\n(sampled actions)" if a.stochastic else "")) if a.metric == "perf"
                          else "pass@k: success within k attempts")
-    axs[1, 0].set_ylabel("final ball-goal distance (m)\nof attempt k")
+    if a.dist:
+        axs[1, 0].set_ylabel("final ball-goal distance (m)\nof attempt k")
     fig.legend(loc="lower center", ncol=2, fontsize=8, frameon=False)
-    fig.tight_layout(rect=(0, 0.12, 1, 1))
+    fig.tight_layout(rect=(0, 0.12 if a.dist else 0.2, 1, 1))
     fig.savefig(a.out, dpi=150)
     json.dump(summary, open(a.out.replace(".png", ".json"), "w"), indent=1)
     print(a.out)
