@@ -438,3 +438,20 @@ Eval (`logs/eval/chain_uobs_eval.sh`, auto-submitted per run): mean action, true
   - σ = 0: −.03 to −.05 at each k.
   - σ = .1 and σ = .3: about 0.
   - So noise-trained policies are robust to that eval noise, but they pay more for it on clean u than they gain.
+
+#### Sensitivity of the u-input policies to errors in u (seed 1, test, n=1024, `eval_perf_dyn.py --u_noise / --u_bias`, `logs/eval/usens.sh`)
+Each cell is perf@1 / perf@5. The "clean" column uses n = 2048.
+
+| training σ | clean | noise .1 | noise .3 | noise .6 | bias −.3 | bias +.3 | bias −.6 | bias +.6 |
+|---|---|---|---|---|---|---|---|---|
+| 0 | .75/.77 | .73/.74 | .52/.52 | .36/.37 | .44/.48 | .49/.45 | .05/.04 | .24/.25 |
+| .1 | .56/.60 | .57/.60 | .50/.55 | .41/.46 | .54/.66 | .36/.44 | .29/.48 | .27/.25 |
+| .3 | .23/.58 | .23/.58 | .23/.56 | .24/.51 | .24/.59 | .25/.54 | .23/.51 | .27/.46 |
+
+- **Eval noise of .1 is inside the policies' tolerance.** 0.1 in u is about 7% in deceleration, and |noise| < .1 in 68% of episodes. Most strikes stay within the goal disc, so the drop is only .02–.03.
+- **Larger errors break the policy trained on clean u.** Noise .3 drops it from .75 to .52, and bias −.6 drops it to .05. Its curves stay flat over attempts: recovery after a failure is .03–.12, so it trusts u and ignores the feedback.
+- **The σ = .3 policy is almost invariant to u errors.**
+  - perf@1 is .23–.27 under every perturbation, so it barely uses u on test.
+  - Its perf@5 holds at .46–.59 through feedback.
+  - It beats the clean-u policy at noise .6 (.51 vs .37 at k = 5) and under either .6 bias.
+- σ = .1 sits in between. Under bias −.3 or −.6 it climbs over attempts (.54 → .66, .29 → .48), so it does use the feedback when u is wrong in that direction.
