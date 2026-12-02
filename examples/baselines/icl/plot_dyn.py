@@ -63,6 +63,7 @@ COMP_STYLE = {"icl-cont-comp": ("#124690", "-", "ICL (no u input, continue on su
 # --view hide: ball hidden after the release + binary feedback (long/left/success), extrapolation split, vs full-obs arms
 HIDE_STYLE = {
     "icl-hide": ("#124690", "-", "ICL, ball hidden after release + binary feedback"),
+    "icl-res": ("#B84A0A", "-", "ICL residual on the oracle at nominal u = 0 (ball hidden + binary)"),
     "markov-hide": ("#a6a6a6", "-", "Markov, ball hidden after release + binary feedback"),
     "privileged-hide": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt), ball hidden after release"),
     "icl-cont-wide": ("#7fa3d9", ":", "ICL, full ball state + metric feedback (earlier run)"),

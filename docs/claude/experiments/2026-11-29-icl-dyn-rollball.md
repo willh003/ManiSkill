@@ -372,3 +372,18 @@ than nominal" correction from the history. Same setup as icl-hide (ball hidden a
 success, 100M, lr 1e-4, precision 1 from the start); residual net and critic from scratch (critic warmup 20 iters), logstd
 from the base. Zero-residual start (smoke test, 256 episodes): narrow .66, wide .27, val 0, test 0 (nominal strike too
 soft for high damping). Runs `icl-res-s{0,1,2}`, Tillicum 551411-551413.
+
+### Residual ICL results (2026-12-02; mean action, perf@k, `logs/plots/dyn_rollball_perf_hide.png`)
+| region | icl-res (residual on oracle at u=0) | icl-hide (plain ICL) | oracle K=1 |
+|---|---|---|---|
+| narrow | .53 .72 .85 .89 .89 | .69 .85 .91 .93 .92 | .91 |
+| wide (train) | .28 .67 .81 .85 .84 | .38 .78 .85 .87 .87 | .88 |
+| val | .00 .25 .50 .58 .56 | .04 .39 .63 .66 .64 | .74 |
+| test | .00 .09 .22 .26 .24 | .01 .25 .44 .49 .48 | .63 |
+
+- The residual learns in-range search (wide .28 -> .85, near the oracle) but extrapolates worse than plain ICL: test
+  .24 vs .48 at k=5, all 3 seeds (.22/.25/.25). Retention on test is also lower (.25-.62 vs ~.78).
+- By sign of u on test: residual .29 at u<0 (nominal too hard) vs .19 at u>0 (nominal too soft); plain ICL .48 / .48.
+  The correction needed at |u| > .8 is larger than any seen in training (relative to the fixed u=0 base), and an
+  additive per-step residual on joint actions does not extrapolate in magnitude; plain ICL appears to shift the strike
+  through its own (learned) features more smoothly.
