@@ -17,7 +17,7 @@ from ppo_dyn import DynAgent
 
 
 @torch.no_grad()
-def rollout(agent, E, u, start):
+def rollout(agent, E, u, start, deterministic=False):
     m, K = len(u), E.K
     idx = torch.arange(m, device=E.dev)
     E.active[:] = False
@@ -28,7 +28,7 @@ def rollout(agent, E, u, start):
     for _ in range(K * E.T_att + 1):
         live = E.active.clone()
         mean, _ = agent.mean(E.obs, E.t_frac(), E.u_obs, E.tok, E.k)  # u_obs == u (noise 0)
-        a = agent.dist(mean).sample()
+        a = mean if deterministic else agent.dist(mean).sample()
         k0 = E.k.clone()
         o = E.step(a)
         ei = (live & o["ended"]).nonzero().squeeze(1)
@@ -46,6 +46,7 @@ def main():
     p.add_argument("--n", type=int, default=2048)
     p.add_argument("--num_envs", type=int, default=1024)
     p.add_argument("--regions", nargs="+", default=["narrow", "wide", "val", "test"])
+    p.add_argument("--deterministic", action="store_true", help="mean action (no sampling); writes perf_det.json")
     a = p.parse_args()
     E = None
     for run in a.runs:
@@ -76,15 +77,27 @@ def main():
             g = torch.Generator(device=E.dev).manual_seed(EVAL_SEED[reg])
             u_all = sample_u(reg, a.n, E.dev, g)
             st_all = E.env.sample_start(a.n, g)
-            parts = [rollout(agent, E, u_all[i:i + E.n], st_all[i:i + E.n]) for i in range(0, a.n, E.n)]
+            parts = [rollout(agent, E, u_all[i:i + E.n], st_all[i:i + E.n], a.deterministic) for i in range(0, a.n, E.n)]
             s = torch.cat([q[0] for q in parts])
             d = torch.cat([q[1] for q in parts])
             first = torch.where(s.any(1), s.argmax(1).float() + 1, torch.full_like(s[:, 0], K + 1.0))
             out[reg] = dict(perf_at_k=s.mean(0).tolist(), pass_at_k=[(first <= k).float().mean().item() for k in range(1, K + 1)],
                             dist_by_attempt=torch.nanmean(d, 0).tolist())
+            # retention / search: P(success at k+1 | success at k), P(success at k+1 | fail at k), and
+            # P(success at k+1 | some success at <= k); per-episode success matrix kept for later analysis
+            prev_any = s.cumsum(1).clamp(max=1)
+            cond = lambda m, nxt: (nxt[m].mean().item() if m.any() else float("nan"))  # noqa: E731
+            out[reg].update(
+                retain=[cond(s[:, k] > 0, s[:, k + 1]) for k in range(K - 1)],
+                recover=[cond(s[:, k] == 0, s[:, k + 1]) for k in range(K - 1)],
+                retain_any=[cond(prev_any[:, k] > 0, s[:, k + 1]) for k in range(K - 1)],
+                succ=s.to(torch.uint8).tolist())
             print(f"{run.name} {reg}: perf@k {[round(x, 3) for x in out[reg]['perf_at_k']]} "
-                  f"pass@k {[round(x, 3) for x in out[reg]['pass_at_k']]}", flush=True)
-        json.dump(dict(n=a.n, results=out), open(run / "perf.json", "w"), indent=1)
+                  f"pass@k {[round(x, 3) for x in out[reg]['pass_at_k']]} "
+                  f"retain {[round(x, 3) for x in out[reg]['retain']]} recover {[round(x, 3) for x in out[reg]['recover']]}",
+                  flush=True)
+        json.dump(dict(n=a.n, deterministic=a.deterministic, results=out),
+                  open(run / ("perf_det.json" if a.deterministic else "perf.json"), "w"))
 
 
 if __name__ == "__main__":
