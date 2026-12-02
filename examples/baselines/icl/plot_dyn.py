@@ -113,6 +113,7 @@ def main():
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
     p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2", "hide"], default="main")
+    p.add_argument("--det", action="store_true", help="mean-action eval (perf_det.json from eval_perf_dyn --deterministic)")
     p.add_argument("--arms", nargs="+", default=None, help="only these arm keys, e.g. icl-cont-wide markov-nou-wide")
     a = p.parse_args()
     STYLE = ALL_STYLE if a.all else MAIN_STYLE
@@ -133,10 +134,10 @@ def main():
         REG_ = [f"{a.view}_{r}" for r in ("train", "val", "test")]
     if a.arms:
         STYLE = {k: v for k, v in {**ALL_STYLE, **MAIN_STYLE}.items() if k in a.arms}
-    a.out = a.out or str(LOG_ROOT / "plots" / (f"dyn_rollball_{a.metric}{'_all' if a.all else ''}{'' if a.view == 'main' else '_' + a.view}.png"))
+    a.out = a.out or str(LOG_ROOT / "plots" / (f"dyn_rollball_{a.metric}{'_all' if a.all else ''}{'' if a.view == 'main' else '_' + a.view}{'_det' if a.det else ''}.png"))
     key = "perf_at_k" if a.metric == "perf" else "success_within"
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
-    runs = load("perf.json" if a.metric == "perf" else "results.json", STYLE)
+    runs = load(("perf_det.json" if a.det else "perf.json") if a.metric == "perf" else "results.json", STYLE)
     fig, axs = plt.subplots(2, len(REG_), figsize=(3.4 * max(len(REG_), 4), 6.2), squeeze=False)
     summary = {}
     for j, reg in enumerate(REG_):
@@ -166,7 +167,8 @@ def main():
         for i in range(2):
             axs[i, j].grid(alpha=0.3)
             axs[i, j].set_xticks(range(1, 6))
-    axs[0, 0].set_ylabel("perf@k: success rate of attempt k" if a.metric == "perf" else "pass@k: success within k attempts")
+    axs[0, 0].set_ylabel(("perf@k: success rate of attempt k" + ("\n(mean action)" if a.det else "")) if a.metric == "perf"
+                         else "pass@k: success within k attempts")
     axs[1, 0].set_ylabel("final ball-goal distance (m)\nof attempt k")
     fig.legend(loc="lower center", ncol=2, fontsize=8, frameon=False)
     fig.tight_layout(rect=(0, 0.12, 1, 1))
