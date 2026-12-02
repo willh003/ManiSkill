@@ -69,18 +69,20 @@ HIDE_STYLE = {
     "icl-cont-wide": ("#7fa3d9", ":", "ICL, full ball state + metric feedback (earlier run)"),
     "markov-nou-wide": ("#d9d9d9", ":", "Markov, full ball state + metric feedback (earlier run)"),
 }
-# --view uobs: hidden ball + binary feedback ICL that also gets the damping u as input; training noise on that input
-# sigma in {0, .1, .3} (blue shades light -> dark); solid = true u at eval, dashed = noisy u (u + .1 N(0,1)) at eval.
+# --view uobs: hidden ball + binary feedback ICL that also gets the damping u as input, by training noise on that input
+# (no u input = infinite noise, then sigma .3, .1, 0; blue shades light -> dark); all evaluated with the true u.
+# --view uobs_eval: the sigma = .1 runs evaluated with the true u (solid) vs a noisy u = u + .1 N(0,1) (dashed).
 # A key "<arm>|<tag>" reads perf_det_<tag>.json instead of perf_det.json.
 UOBS_STYLE = {
-    "icl-hide-utrue": ("#8fb0e0", "-", "ICL + u input, trained on true u; eval true u"),
-    "icl-hide-utrue|un0.1": ("#8fb0e0", "--", "ICL + u input, trained on true u; eval noisy u"),
-    "icl-hide-un01": ("#3f6cb8", "-", "ICL + u input, trained with noise .1; eval true u"),
-    "icl-hide-un01|un0.1": ("#3f6cb8", "--", "ICL + u input, trained with noise .1; eval noisy u"),
-    "icl-hide-un03": ("#0b2b5e", "-", "ICL + u input, trained with noise .3; eval true u"),
-    "icl-hide-un03|un0.1": ("#0b2b5e", "--", "ICL + u input, trained with noise .3; eval noisy u"),
-    "icl-hide": ("#B84A0A", "-", "ICL, no u input"),
-    "markov-hide": ("#a6a6a6", "-", "Markov, no u input"),
+    "icl-hide": ("#c3d3ee", "-", "ICL, no u input"),
+    "icl-hide-un03": ("#7fa3d9", "-", "ICL + u input, training noise sigma = .3"),
+    "icl-hide-un01": ("#3f6cb8", "-", "ICL + u input, training noise sigma = .1"),
+    "icl-hide-utrue": ("#124690", "-", "ICL + u input, clean u in training"),
+    "privileged-hide": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt)"),
+}
+UOBS_EVAL_STYLE = {
+    "icl-hide-un01": ("#124690", "-", "ICL + u input (training noise .1), eval with true u"),
+    "icl-hide-un01|un0.1": ("#124690", "--", "ICL + u input (training noise .1), eval with noisy u (u + .1 N(0,1))"),
     "privileged-hide": ("#E97BA4", "--", "u-aware oracle (true u, 1 attempt)"),
 }
 # --view win: interpolation split (train on |u| windows, val / test in the gaps)
@@ -129,7 +131,7 @@ def main():
     p.add_argument("--metric", choices=["perf", "pass"], default="perf")
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
-    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2", "hide", "uobs"], default="main")
+    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2", "hide", "uobs", "uobs_eval"], default="main")
     p.add_argument("--dist", action="store_true", help="add a second row: final ball-goal distance of attempt k")
     p.add_argument("--exclude", nargs="+", default=[], help="drop these arm keys from the view")
     p.add_argument("--stochastic", action="store_true", help="sampled-action eval (perf.json); default: mean action (perf_det.json)")
@@ -141,6 +143,8 @@ def main():
         STYLE = HIDE_STYLE
     if a.view == "uobs":
         STYLE = UOBS_STYLE
+    if a.view == "uobs_eval":
+        STYLE = UOBS_EVAL_STYLE
     if a.view == "far":
         STYLE = FAR_STYLE
     elif a.view == "win":
