@@ -156,4 +156,11 @@ The cue is a rendered image of the target object itself, which replaces the FMNI
   - The eval reports perf@k (`perf_at_k`), pass@k (`success_within`), and retain / recover.
 - **Memory.** `--hist gru` (`models.GRUEnc`) runs a GRU over the k written attempt tokens. `--hist tf` is the transformer.
 - **Oracle.** `oracle.py --cue objimg` uses the classifier plus elimination, and repeats a success it has observed.
+- **End-to-end trainer: `ppo_clutter.py`.** This is the one used for results. It ports the RollBallDyn hide-ball pipeline (`ppo_dyn --no_u_slot`):
+  - One MLP on `[obs, t, CNN(cue)]`; ICL appends `[TFEnc(tokens), k/K]`.
+  - Markov is trained from scratch. ICL warm-starts from it with `--init_from`; the new motor columns are zero-padded, giving an identical action at init.
+  - The target probe is detached.
+  - The reward is the ppo_dyn dense reward with Φ_end.
+  - Episodes are forced to K attempts, and evaluation uses the deterministic mean action.
+  - The `ppo_icl --cue objimg` goal-head path (frozen motor) is superseded for this task.
 - **Final eval.** Splits train / val / test / test_shift. The full α sweep runs on train, test and test_shift.
