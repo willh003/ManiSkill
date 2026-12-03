@@ -368,7 +368,7 @@ def main():
         it1 = it + 1
         if it1 % 10 == 0 or it1 == n_iters:
             el = time.time() - t_start
-            m = dict(sps=(it1 - it0) * B / el, alpha_max=am, grad_norms=gnorm, motor_grad_norm=motor_gn, v_loss=v_loss.item(), pg_loss=pg.item(),
+            m = dict(sps=(it1 - it0) * B / el, alpha_max=am, **{f"grad_norm_g{i}": g for i, g in enumerate(gnorm)}, motor_grad_norm=motor_gn, v_loss=v_loss.item(), pg_loss=pg.item(),
                      approx_kl=approx_kl.item(), clipfrac=float(np.mean(clipfracs)) if clipfracs else 0.0,
                      probe_ce=float(probe_ce), probe_acc=float(probe_acc), logstd=agent.logstd.mean().item(),
                      gpu_peak_gb=torch.cuda.max_memory_allocated() / 2**30,
