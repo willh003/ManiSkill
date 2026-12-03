@@ -499,3 +499,49 @@ Every token also carries the strike (release speed and angle). With one strike p
   - fbsucc: 557998 / 557999 / 558000;
   - fbphys: 558001 / 558002 / 558003;
   - fbbinphys: 558004 / 558005 / 558006.
+
+### 2026-12-03: results, u-input ablation on comp2
+Plots, produced by `plot_dyn.py --view comp2_uobs` / `comp2_uobs_eval`:
+- `logs/plots/dyn_rollball_perf_comp2_uobs.png` (true u at eval);
+- `logs/plots/dyn_rollball_perf_comp2_uobs_eval.png` (σ = .1 arm, true vs noisy u).
+
+All numbers are mean action, seed means (n = 3), perf@1 … perf@5, with pass@5 last.
+
+| arm | comp2_train | comp2_val | comp_test (\|u1−u2\| > 1) |
+|---|---|---|---|
+| Markov, no u | .21 flat (pass@5 .24) | .12 flat (.15) | .01 flat (.02) |
+| ICL, no u | .26 .69 .83 .86 .87 (.96) | .15 .42 .58 .64 .63 (.80) | .03 .07 .14 .17 .15 (.26) |
+| ICL + u, σ = .3 | .82 .90 .90 .91 .91 (.99) | .41 .64 .70 .72 .71 (.87) | .03 .12 .17 .18 .20 (.30) |
+| ICL + u, σ = .1 | .94 flat (.99) | .80 .87 .89 .89 .87 (.98) | .30 .47 .55 .54 .50 (.72) |
+| ICL + u, clean | .95 flat (.99) | .92 flat (.99) | .61 .68 .67 .67 .68 (.86) |
+
+Noisy-u evals (u + s·N(0, I₂)), test perf@1 / perf@5:
+- σ = .1 arm: at s = .1, .29 / .48 (clean .30 / .50); at s = .3, .25 / .39.
+- Clean arm: at s = .1, .56 / .65; at s = .3, .34 / .44.
+- σ = .3 arm: at s = .3, .05 / .18 (≈ clean).
+
+Takeaways:
+- Without u, ICL solves the in-distribution search: train .26 → .87, val .15 → .63.
+- Without u, ICL barely transfers to the mismatched corners (test .03 → .15, retain .60). The comp2 test is much harder than the 1-factor extrapolation test.
+- An accurate u input transfers best. The clean arm reaches .61 on the first try on test. σ = .1 also searches: .30 → .55.
+- σ = .3 ≈ no u on test, so a noisy input doesn't help compositional generalization.
+- As in 1D, eval noise at the training level costs almost nothing.
+
+### 2026-12-03: results, semantic vs physics feedback
+Plot: `logs/plots/dyn_rollball_perf_feedback.png` (`plot_dyn.py --view feedback`). All arms share the init, the 100M-step budget and forced continuation (`icl-hide` was trained with `--continue_on_success`).
+
+Numbers are mean action, seed means (n = 3): perf@1 … perf@5, with pass@5 last.
+
+| feedback | train (\|u\| ≤ .7) | val | test (.8–1) |
+|---|---|---|---|
+| success flag | .38 .59 .63 .68 .67 (.80) | .10 .12 .22 .30 .27 (.37) | .04 .07 .15 .19 .17 (.26) |
+| direction (`icl-hide`) | .38 .78 .85 .87 .87 (.96) | .04 .39 .63 .66 .64 (.82) | .01 .25 .44 .49 .48 (.65) |
+| physics (no success) | .39 .90 .91 .91 .89 (.96) | .02 .69 .73 .72 .71 (.85) | .00 .52 .56 .54 .54 (.72) |
+| direction + physics | .38 .90 .90 .91 .91 (.97) | .02 .72 .74 .74 .72 (.87) | .00 .51 .56 .59 .55 (.76) |
+
+Takeaways:
+- **Physics feedback beats semantic feedback.** One attempt's two speed samples identify the damping, so attempt 2 jumps straight to its plateau: test .52 at k = 2, against .25 with direction.
+- **Direction gets close only by k = 4–5** (.49), through search.
+- **Success-only is far worse** (test ≤ .19). A bare hit/miss bit gives no sign for the correction.
+- **Direction on top of physics adds little**: test perf@5 .55 vs .54, pass@5 .76 vs .72.
+- **The physics arms plateau after k = 2** instead of refining further. Test perf stays near .55, below the 1D clean-u ICL (.73), so the mapping from the identified damping to a strike outside the training range is the bottleneck.

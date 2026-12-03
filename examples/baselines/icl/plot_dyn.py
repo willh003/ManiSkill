@@ -83,6 +83,16 @@ UOBS_EVAL_STYLE = {
     "icl-hide-un01": ("#124690", "-", "ICL + u input (training noise .1), eval with true u"),
     "icl-hide-un01|un0.1": ("#124690", "--", "ICL + u input (training noise .1), eval with noisy u (u + .1 N(0,1))"),
 }
+# --view comp2_uobs / comp2_uobs_eval: the same u-input sweep on the two-factor comp2 split (independent noise per factor)
+COMP2_UOBS_STYLE = {k.replace("icl-hide", "icl-hide-comp2"): v for k, v in UOBS_STYLE.items()}
+COMP2_UOBS_EVAL_STYLE = {k.replace("icl-hide", "icl-hide-comp2"): v for k, v in UOBS_EVAL_STYLE.items()}
+# --view feedback: what the attempt token reveals (extrapolation split, ball hidden after release, same init / budget)
+FEEDBACK_STYLE = {
+    "icl-hide": ("#124690", "-", "direction: long/left + success + strike"),
+    "icl-hide-fbsucc": ("#B84A0A", "-", "success flag + strike"),
+    "icl-hide-fbphys": ("#0E7A51", "-", "physics: ball speed at .25 s / .5 s + strike (no success)"),
+    "icl-hide-fbbinphys": ("#894C12", "-", "direction + physics"),
+}
 # --view win: interpolation split (train on |u| windows, val / test in the gaps)
 WIN_STYLE = {
     "icl-cont-win": ("#124690", "-", "ICL (no u input, continue on success)"),
@@ -129,7 +139,7 @@ def main():
     p.add_argument("--metric", choices=["perf", "pass"], default="perf")
     p.add_argument("--out", default=None)
     p.add_argument("--all", action="store_true", help="every arm (ablations, narrow-trained, u-slot variants)")
-    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2", "hide", "uobs", "uobs_eval"], default="main")
+    p.add_argument("--view", choices=["main", "far", "win", "winA", "winB", "comp", "comp2", "hide", "uobs", "uobs_eval", "comp2_uobs", "comp2_uobs_eval", "feedback"], default="main")
     p.add_argument("--dist", action="store_true", help="add a second row: final ball-goal distance of attempt k")
     p.add_argument("--exclude", nargs="+", default=[], help="drop these arm keys from the view")
     p.add_argument("--stochastic", action="store_true", help="sampled-action eval (perf.json); default: mean action (perf_det.json)")
@@ -143,6 +153,11 @@ def main():
         STYLE = UOBS_STYLE
     if a.view == "uobs_eval":
         STYLE = UOBS_EVAL_STYLE
+    if a.view == "feedback":
+        STYLE = FEEDBACK_STYLE
+    if a.view in ("comp2_uobs", "comp2_uobs_eval"):
+        STYLE = COMP2_UOBS_STYLE if a.view == "comp2_uobs" else COMP2_UOBS_EVAL_STYLE
+        REG_ = ["comp2_train", "comp2_val", "comp_test"]
     if a.view == "far":
         STYLE = FAR_STYLE
     elif a.view == "win":
