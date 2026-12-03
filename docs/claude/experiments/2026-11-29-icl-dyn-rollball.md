@@ -455,3 +455,23 @@ Each cell is perf@1 / perf@5. The "clean" column uses n = 2048.
   - Its perf@5 holds at .46–.59 through feedback.
   - It beats the clean-u policy at noise .6 (.51 vs .37 at k = 5) and under either .6 bias.
 - σ = .1 sits in between. Under bias −.3 or −.6 it climbs over attempts (.54 → .66, .29 → .48), so it does use the feedback when u is wrong in that direction.
+
+### 2026-12-02: launch, the u-input ablation on the two-factor comp2 split
+- **Setup** is the same as the 1-factor ablation above, moved to comp2:
+  - curve 0.6, train |u1−u2| ≤ .3, val band, test `comp_test` (|u1−u2| > 1);
+  - ball hidden after release, binary feedback;
+  - mean-action evals.
+- **New since the 1-factor runs:**
+  - Training forces all K attempts. This is now the `ppo_dyn` default; the old behaviour is `--stop_on_success`.
+  - Every k is logged: `eval/<reg>/perf{k}`, `pass{k}`, and in training `train_perf{k}`, `train_pass{k}`.
+- **Runs (Tillicum):**
+  1. `markov-hide-comp2-s{0,1,2}` (557407 / 557412 / 557417). Markov, no u, 60M steps, lr 3e-4, precision ramp 0 → .3. It is both the baseline and the init for the ICL runs.
+  2. Each ICL run is `afterok` on its seed's Markov run: 100M steps, lr 1e-4, critic warmup 5, init from `markov-hide-comp2-s{s}`.
+     - `icl-hide-comp2` (no u input): 557408 / 413 / 418;
+     - `icl-hide-comp2-utrue` (σ = 0): 557409 / 414 / 419;
+     - `icl-hide-comp2-un01` (σ = .1): 557410 / 415 / 420;
+     - `icl-hide-comp2-un03` (σ = .3): 557411 / 416 / 421.
+     - With the u input, the noise is `--u_obs_noise_fixed`, drawn independently per variable: u_obs = (u1, u2) + σ·N(0, I₂), once per episode.
+  3. Evals run in the same job after training:
+     - `eval_perf_dyn.py --regions comp2_train comp2_val comp_test`, true u;
+     - for the u-input arms, also `--u_noise .1` and `--u_noise .3`, since the 1-factor check showed .1 is inside the policy's tolerance.
