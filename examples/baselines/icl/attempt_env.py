@@ -5,7 +5,10 @@ Episode: a cue image (FMNIST, noisy) picks the hidden target. Up to K attempts o
   - attempt reaches a wrong target, misses, or times out -> the sim is restored to the episode's start state (same cue,
     same layout, same robot qpos), k += 1, and a token is written for the failed attempt
   - after the K-th failed attempt the episode ends (terminal for agents that observe k; a time limit for Markov agents)
-Token of a failed attempt: [hit one-hot (N) | timeout flag (1) | feedback]
+Forced-K mode (continue_on_success = True; needs success_bit): a success also only ends the ATTEMPT (+1, restore, token
+written with success bit 1); the episode always runs all K attempts, so per-attempt success (perf@k) is defined and the
+policy must learn to retain a success. Used for image-cue training (ppo_icl --cue objimg) and for all its evals.
+Token of a failed attempt: [hit one-hot (N) | timeout flag (1) | success bit (1, only if success_bit) | feedback]
   feedback 'sparse':  none
   feedback 'unitvec': unit vector (2) from the reached candidate to the true target in the env's target_xy frame
                       (zero for timeouts / misses: no information about the target)
@@ -28,14 +31,17 @@ T_ATT = {"rollball": 80, "clutter": 75, "pusht": 120}
 
 
 class MultiAttemptEnv:
-    def __init__(self, task, num_envs, K, feedback="sparse", T_att=None, gamma=0.99, shaping=1.0, seed=0, sim_kwargs=None):
+    def __init__(self, task, num_envs, K, feedback="sparse", T_att=None, gamma=0.99, shaping=1.0, seed=0, sim_kwargs=None,
+                 cue_shape=(1, 28, 28), success_bit=False):
         self.task, self.K, self.fb, self.gamma, self.shaping = task, K, feedback, gamma, shaping
         self.T_att = T_att or T_ATT[task]
         self.env = gym.make(TASKS[task], num_envs=num_envs, obs_mode="state", reward_mode="normalized_dense",
                             sim_backend="gpu", **(sim_kwargs or {})).unwrapped
         self.n, self.dev = num_envs, self.env.device
         self.N = self.env.N_TARGETS
-        self.TD = self.N + 1 + FB_DIM[feedback]
+        self.sb = int(success_bit)
+        self.TD = self.N + 1 + self.sb + FB_DIM[feedback]
+        self.continue_on_success = False
         self.act_dim = self.env.single_action_space.shape[0]
         self.act_low = torch.as_tensor(self.env.single_action_space.low, device=self.dev)
         self.act_high = torch.as_tensor(self.env.single_action_space.high, device=self.dev)
@@ -44,7 +50,7 @@ class MultiAttemptEnv:
         self.priv_dim = self.env.privileged_obs().shape[1]
         n, dev = self.n, self.dev
         self.obs = obs
-        self.cue = torch.zeros(n, 1, 28, 28, device=dev)
+        self.cue = torch.zeros(n, *cue_shape, device=dev)
         self.target = torch.zeros(n, dtype=torch.long, device=dev)
         self.t = torch.zeros(n, dtype=torch.long, device=dev)
         self.k = torch.zeros(n, dtype=torch.long, device=dev)
@@ -106,6 +112,8 @@ class MultiAttemptEnv:
         reached = hit >= 0
         timeout = (~reached) & (out["miss"] | (self.t >= self.T_att))
         fail = self.active & ~success & (reached | timeout)
+        ended = success | fail
+        nxt = ended if self.continue_on_success else fail  # attempts that end without ending the episode by success
         ar = torch.arange(self.n, device=self.dev)
         hit_c = hit.clamp(min=0)
         repeat = fail & reached & self.tried[ar, hit_c]
@@ -114,17 +122,19 @@ class MultiAttemptEnv:
         tok = torch.zeros(self.n, self.TD, device=self.dev)
         tok[:, : self.N] = F.one_hot(hit_c, self.N).float() * reached[:, None].float()
         tok[:, self.N] = timeout.float()
+        if self.sb:
+            tok[:, self.N + 1] = success.float()
         if self.fb == "unitvec":
             v = self.cand_xy[ar, self.target] - self.cand_xy[ar, hit_c]
             v = v / torch.linalg.norm(v, dim=1, keepdim=True).clamp(min=1e-6)
-            tok[:, self.N + 1:] = v * reached[:, None].float()
-        fi = fail.nonzero().squeeze(1)
+            tok[:, self.N + 1 + self.sb:] = v * (reached & ~success)[:, None].float()
+        fi = nxt.nonzero().squeeze(1)
         slot = self.k.clamp(max=self.K - 1)
         self.tok[fi, slot[fi]] = tok[fi]
         self.tried[fi, hit_c[fi]] |= reached[fi]
-        self.k += fail.long()
-        done = success | (fail & (self.k >= self.K))
-        restore = fail & ~done
+        self.k += nxt.long()
+        done = (nxt & (self.k >= self.K)) if self.continue_on_success else success | (fail & (self.k >= self.K))
+        restore = nxt & ~done
         # shaping: Phi(s') for continuing steps; after a restore Phi(start); 0 at terminal states
         phi_new = e.potential(info)
         r_shape = -self.phi.clone()
@@ -153,7 +163,7 @@ class MultiAttemptEnv:
         phi_next = torch.where(done, torch.zeros_like(self.phi), self.phi)
         r_shape += self.gamma * phi_next
         reward = reward + self.shaping * r_shape * (self.active | done).float()
-        return dict(reward=reward, success=success, attempt_fail=fail, timeout=fail & timeout, hit=hit, repeat=repeat,
+        return dict(reward=reward, success=success, attempt_fail=fail, timeout=fail & timeout, hit=hit, repeat=repeat, ended=ended,
                     done=done, k_before=k_before, tok_slot=slot, tok_new=tok)
 
     # ------------------------------------------------------------------ observations

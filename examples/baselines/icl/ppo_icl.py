@@ -1,4 +1,10 @@
-"""PPO for K-attempt search episodes with a noisy FMNIST cue (attempt_env.MultiAttemptEnv).
+"""PPO for K-attempt search episodes with a noisy image cue (attempt_env.MultiAttemptEnv).
+
+Cues (--cue): fmnist (FMNIST class -> target, fmnist_cue.py) or objimg (a rendered RGB image of the target object itself,
+obj_cue.py; clutter only; train on train images, select on val, final eval on held-out test and test_shift images).
+With --cue objimg every episode runs all K attempts (a success also restores the start state and writes a token with a
+success bit), and evals report perf@k (success of attempt k itself) next to pass@k; --stop_on_success restores the old
+mode (the default for fmnist, so old runs stay reproducible).
 
 Agents:
   privileged  motor policy given the true target (the 'expert' motor; trained with K=1 by default)
@@ -25,7 +31,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ppo"))
 from run_logging import LOG_ROOT, RunDir  # noqa: E402
 
 from attempt_env import MultiAttemptEnv, T_ATT  # noqa: E402
-from fmnist_cue import eval_sets, load_cues  # noqa: E402
+import fmnist_cue  # noqa: E402
+import obj_cue  # noqa: E402
+from fmnist_cue import eval_sets  # noqa: E402
 from models import PPOAgent  # noqa: E402
 
 GAMMA = {"rollball": 0.97, "clutter": 0.97, "pusht": 0.99}
@@ -42,6 +50,12 @@ def parse():
     p.add_argument("--agent", choices=["privileged", "markov", "icl"], default="icl")
     p.add_argument("--arch", choices=["goal", "flat"], default="goal")
     p.add_argument("--feedback", choices=["sparse", "unitvec"], default="sparse")
+    p.add_argument("--cue", choices=["fmnist", "objimg"], default="fmnist",
+                   help="fmnist: FMNIST class cue; objimg: rendered image of the target object (clutter)")
+    p.add_argument("--hist", choices=["tf", "gru"], default="tf", help="icl memory over attempt tokens: transformer or GRU")
+    p.add_argument("--stop_on_success", action=argparse.BooleanOptionalAction, default=None,
+                   help="a success ends the episode (default for fmnist). Otherwise (default for objimg) every episode runs "
+                        "all K attempts and tokens carry a success bit; evals then report perf@k")
     p.add_argument("--K", type=int, default=None, help="attempts per episode (default 1 privileged, 5 otherwise)")
     p.add_argument("--T_att", type=int, default=None)
     p.add_argument("--num_envs", type=int, default=1024)
@@ -87,7 +101,11 @@ def parse():
     a.gamma = a.gamma or GAMMA[a.task]
     if a.agent != "icl":
         a.feedback = "sparse"
-    a.name = a.name or f"icl-{a.task}-{a.agent}" + (f"-{a.feedback}" if a.agent == "icl" else "") + f"-s{a.seed}"
+    if a.stop_on_success is None:
+        a.stop_on_success = a.cue == "fmnist"
+    if a.cue == "objimg":
+        assert a.task == "clutter", "object-image cues exist for the clutter objects only"
+    a.name = a.name or f"icl-{a.task}" + ("-img" if a.cue == "objimg" else "") + f"-{a.agent}" + (f"-{a.feedback}" if a.agent == "icl" else "") + f"-s{a.seed}"
     return a
 
 
@@ -139,6 +157,7 @@ def rollout_eval(agent, E, cue, target, gamma, motor_sample=False):
     ret = torch.zeros(E.n, device=E.dev)
     n_fail, n_rep, n_to = (torch.zeros(E.n, device=E.dev) for _ in range(3))
     first_g = torch.full((E.n,), -1, dtype=torch.long, device=E.dev)
+    succ_k = torch.zeros(E.n, E.K, device=E.dev)
     flat_belief = agent.arch == "flat" and hasattr(agent, "belief_head")
     if flat_belief:  # belief argmax before the first attempt
         first_g = agent.belief_logits(E.cue, E.tok, E.k).argmax(-1)
@@ -150,6 +169,9 @@ def rollout_eval(agent, E, cue, target, gamma, motor_sample=False):
         o = E.step(a)
         steps += live.float()
         win = live & o["success"]
+        wi = win.nonzero().squeeze(1)
+        succ_k[wi, k0[wi].clamp(max=E.K - 1)] = 1.0
+        win = win & (attempt_of > E.K)  # first success
         attempt_of = torch.where(win, k0 + 1.0, attempt_of)
         ret = torch.where(win, gamma ** (steps - 1), ret)
         n_fail += (live & o["attempt_fail"]).float()
@@ -158,7 +180,7 @@ def rollout_eval(agent, E, cue, target, gamma, motor_sample=False):
         if not E.active.any():
             break
     sl = slice(0, m)
-    return dict(attempt_of=attempt_of[sl], ret=ret[sl], n_fail=n_fail[sl], n_rep=n_rep[sl], n_to=n_to[sl],
+    return dict(attempt_of=attempt_of[sl], succ_k=succ_k[sl], ret=ret[sl], n_fail=n_fail[sl], n_rep=n_rep[sl], n_to=n_to[sl],
                 goal_acc=(first_g[sl] == target).float() if (agent.arch == "goal" or flat_belief) else torch.zeros(m, device=E.dev))
 
 
@@ -167,25 +189,34 @@ def summarize(r, K):
     within = [(a <= k).float().mean().item() for k in range(1, K + 1)]
     solved = a <= K
     nf = r["n_fail"].sum().clamp(min=1)
-    return dict(success_within=within, first_attempt_acc=within[0], success=within[-1], mean_attempts=a.mean().item(),
+    s = r["succ_k"]
+    cond = lambda m, nxt: (nxt[m].mean().item() if m.any() else float("nan"))  # noqa: E731
+    return dict(perf_at_k=s.mean(0).tolist(), retain=[cond(s[:, k] > 0, s[:, k + 1]) for k in range(K - 1)],
+                recover=[cond(s[:, k] == 0, s[:, k + 1]) for k in range(K - 1)],
+                success_within=within, first_attempt_acc=within[0], success=within[-1], mean_attempts=a.mean().item(),
                 repeat_rate=(r["n_rep"].sum() / nf).item(),
                 timeout_rate=(r["n_to"].sum() / (r["n_fail"].sum() + solved.sum()).clamp(min=1)).item(),
                 mean_return=r["ret"].mean().item(), first_goal_acc=r["goal_acc"].mean().item())
 
 
 @torch.no_grad()
-def evaluate(agent, E, data, n, full, gamma, motor_sample=None, splits=("test", "train")):
+def evaluate(agent, E, data, n, full, gamma, motor_sample=None, splits=("test", "train"), full_splits=None):
+    """full_splits: splits evaluated on every noise level (others: clean + noisy only); default all if full."""
     if motor_sample is None:  # always evaluate the deterministic (mean) policy
         motor_sample = False
     agent.eval()
     E.set_precision(1.0)
+    cont, E.continue_on_success = E.continue_on_success, bool(E.sb)  # perf@k whenever tokens carry a success bit
     res = {}
-    for key, x, y in eval_sets(data, n, full=full, splits=splits):
+    full_splits = splits if (full and full_splits is None) else (full_splits or ())
+    sets = [x for sp in splits for x in eval_sets(data, n, full=sp in full_splits, splits=(sp,))]
+    for key, x, y in sets:
         parts = []
         for i in range(0, len(y), E.n):
             parts.append(rollout_eval(agent, E, x[i:i + E.n], y[i:i + E.n], gamma, motor_sample))
         r = {k: torch.cat([p[k] for p in parts]) for k in parts[0]}
         res[key] = summarize(r, E.K)
+    E.continue_on_success = cont
     agent.train()
     return res
 
@@ -199,11 +230,15 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
     out = str(LOG_ROOT / "runs" / args.name)
     run = RunDir(out, args)
+    cue_mod = obj_cue if args.cue == "objimg" else fmnist_cue
+    cue_shape = (3, 64, 64) if args.cue == "objimg" else (1, 28, 28)
     E = MultiAttemptEnv(args.task, args.num_envs, args.K, args.feedback, args.T_att, args.gamma,
-                        shaping=args.shaping, seed=args.seed)
+                        shaping=args.shaping, seed=args.seed, cue_shape=cue_shape, success_bit=not args.stop_on_success)
+    E.continue_on_success = not args.stop_on_success
     dev = E.dev
-    data = load_cues(dev)
-    agent = PPOAgent(args.agent, args.arch, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K).to(dev)
+    data = cue_mod.load_cues(dev)
+    agent = PPOAgent(args.agent, args.arch, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, cue_shape=cue_shape,
+                     hist=args.hist).to(dev)
     if args.init_motor:
         sd = torch.load(args.init_motor, map_location=dev)["agent"]
         own = agent.state_dict()
@@ -268,7 +303,7 @@ def main():
     # rollout buffers
     z = lambda *s, dt=torch.float: torch.zeros(T, n, *s, dtype=dt, device=dev)
     b_obs, b_priv = z(E.obs_dim), z(E.priv_dim)
-    b_cue = z(1, 28, 28, dt=torch.float16)
+    b_cue = z(*cue_shape, dt=torch.float16)
     b_tok, b_k = z(args.K, E.TD), z(dt=torch.long)
     b_t, b_tgt = z(), z(dt=torch.long)
     b_g, b_choice = z(dt=torch.long), z(dt=torch.bool)
@@ -288,7 +323,10 @@ def main():
 
     cur_g = torch.zeros(n, dtype=torch.long, device=dev)
     t_start, t_ck = time.time(), time.time()
-    stats = dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0, phi=0.0, phimax=0.0, nphi=0)
+    new_stats = lambda: dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0, phi=0.0, phimax=0.0, nphi=0,  # noqa: E731
+                             ends_k=torch.zeros(args.K, device=dev), succ_k=torch.zeros(args.K, device=dev))
+    stats = new_stats()
+    first_succ = torch.full((n,), args.K + 1, device=dev, dtype=torch.long)
     if it0 < n_iters:
         restart_training()
     for it in range(it0, n_iters):
@@ -311,10 +349,16 @@ def main():
             b_r[s], b_done[s] = r, o["done"].float()
             gstep += n
             d = o["done"]
+            first_succ = torch.where(o["success"] & (first_succ > args.K), k_before + 1, first_succ)
+            en = o["ended"]
+            kb = k_before.clamp(max=args.K - 1)
+            stats["ends_k"].index_add_(0, kb[en], torch.ones_like(kb[en], dtype=torch.float))
+            stats["succ_k"].index_add_(0, kb[en], o["success"][en].float())
             if d.any():
                 stats["ep"] += d.sum().item()
-                stats["succ"] += (d & o["success"]).sum().item()
-                stats["att"] += torch.where(o["success"], k_before + 1, torch.full_like(k_before, args.K + 1))[d].float().sum().item()
+                stats["succ"] += (first_succ[d] <= args.K).sum().item()  # pass@K
+                stats["att"] += first_succ[d].float().sum().item()
+                first_succ[d] = args.K + 1
             stats["fails"] += o["attempt_fail"].sum().item()
             stats["rep"] += o["repeat"].sum().item()
             stats["to"] += o["timeout"].sum().item()
@@ -416,21 +460,28 @@ def main():
                 m.update(train_success=stats["succ"] / stats["ep"], train_mean_attempts=stats["att"] / stats["ep"])
             if stats["fails"]:
                 m.update(train_repeat_rate=stats["rep"] / stats["fails"], train_timeout_frac=stats["to"] / stats["fails"])
+            pk = (stats["succ_k"] / stats["ends_k"].clamp(min=1)).tolist()  # training perf@k (per attempt index)
+            m.update({f"train_perf{k + 1}": v for k, v in enumerate(pk) if stats["ends_k"][k] > 0})
             m.update(phi_mean=stats["phi"] / max(1, stats["nphi"]), phi_max=stats["phimax"],
                      reward_mean=b_r.mean().item())
-            stats = dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0, phi=0.0, phimax=0.0, nphi=0)
+            stats = new_stats()
             if it1 % args.eval_every == 0 or it1 == n_iters:
                 ev = evaluate(agent, E, data, args.eval_n, False, args.gamma, splits=args.eval_splits)
                 for key, r in ev.items():
                     for mk in ("first_attempt_acc", "success", "mean_attempts", "repeat_rate", "timeout_rate", "first_goal_acc"):
                         m[f"eval/{key}/{mk}"] = r[mk]
+                    for k in range(args.K):
+                        m[f"eval/{key}/perf{k + 1}"] = r["perf_at_k"][k]
+                        m[f"eval/{key}/pass{k + 1}"] = r["success_within"][k]
                 restart_training()
+                first_succ.fill_(args.K + 1)
             run.log(gstep, m)
-            msg = f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} succ {m.get('train_success', float('nan')):.3f} " \
+            msg = f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} perf1 {m.get('train_perf1', float('nan')):.3f} perfK {m.get(f'train_perf{args.K}', float('nan')):.3f} succ {m.get('train_success', float('nan')):.3f} " \
                   f"att {m.get('train_mean_attempts', float('nan')):.2f} rep {m.get('train_repeat_rate', float('nan')):.2f} " \
                   f"bel {m['belief_acc']:.2f} phi {m['phi_mean']:.3f}/{m['phi_max']:.2f} a_max {am:.2f} prec {m['precision']:.2f} kl {m['approx_kl']:.3f} gpu {m['gpu_peak_gb']:.1f}G rss {m['rss_gb']:.1f}G"
-            evs = " ".join(f"{k.split('/')[1]}/{k.split('/')[2]}:{v:.3f}" for k, v in m.items()
-                           if k.startswith("eval/") and (k.endswith("/success") or k.endswith("first_attempt_acc")))
+            evs = " ".join(f"{'/'.join(k.split('/')[1:])}:{v:.3f}" for k, v in m.items()
+                           if k.startswith("eval/") and (k.endswith("/success") or k.endswith("first_attempt_acc")
+                                                         or k.endswith(f"/perf{args.K}")))
             print(msg + (" | " + evs if evs else ""), flush=True)
         if time.time() - t_ck > args.ckpt_minutes * 60:
             save("last.pt", it1)
@@ -438,12 +489,15 @@ def main():
     if it0 < n_iters:
         save("last.pt", n_iters)
         save("final.pt", n_iters)
-    res = evaluate(agent, E, data, args.final_eval_n, True, args.gamma, splits=("train", "val", "test"))
+    final_splits = ("train", "val", "test") + (("test_shift",) if "test_shift" in data else ())
+    res = evaluate(agent, E, data, args.final_eval_n, True, args.gamma, splits=final_splits,
+                   full_splits=("test", "test_shift", "train"))
     run.save_json("results.json", dict(name=args.name, task=args.task, agent=args.agent, arch=args.arch, feedback=args.feedback,
+                                        cue=args.cue, hist=args.hist, stop_on_success=args.stop_on_success,
                                         K=args.K, T_att=args.T_att, seed=args.seed, steps=gstep, results=res))
-    for key in ("test/clean", "test/noisy", "val/clean", "val/noisy", "train/clean", "train/noisy"):
+    for key in [f"{sp}/{c}" for sp in final_splits[::-1] for c in ("clean", "noisy")]:
         r = res[key]
-        print(f"[final] {key}: within {[round(x, 3) for x in r['success_within']]} att {r['mean_attempts']:.2f} "
+        print(f"[final] {key}: perf@k {[round(x, 3) for x in r['perf_at_k']]} pass@k {[round(x, 3) for x in r['success_within']]} att {r['mean_attempts']:.2f} "
               f"rep {r['repeat_rate']:.2f} to {r['timeout_rate']:.2f} goal_acc {r['first_goal_acc']:.3f}", flush=True)
     print(f"done in {time.time() - t_start:.0f}s", flush=True)
 

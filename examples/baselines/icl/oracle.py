@@ -4,6 +4,7 @@ driven by a privileged PPO motor (true-goal expert) as the controller.
   sparse:  pick the most probable target not reached before
   unitvec: additionally drop candidates c whose direction from a reached candidate h disagrees with the feedback vector
 
+With success-bit tokens (forced-K episodes, --cue objimg): after a success it re-picks the object that succeeded.
 Classifiers: trained on the train cue subset, once on clean cues and once with alpha ~ U(0,1) noise; both are evaluated.
 Usage: python oracle.py --task rollball --motor logs/runs/<privileged run>/checkpoints/final.pt --feedback unitvec
 """
@@ -17,15 +18,18 @@ import torch.nn.functional as F
 from torch.distributions import Categorical
 
 from attempt_env import MultiAttemptEnv, T_ATT
-from fmnist_cue import CueEncoder, N_TARGETS, add_noise, load_cues
+import fmnist_cue
+import obj_cue
+from fmnist_cue import CueEncoder, N_TARGETS, add_noise
+from obj_cue import RGBCueEncoder
 from models import PPOAgent, mlp
 from ppo_icl import GAMMA, LOG_ROOT, evaluate
 
 
 class Classifier(nn.Module):
-    def __init__(self):
+    def __init__(self, rgb=False):
         super().__init__()
-        self.enc = CueEncoder()
+        self.enc = RGBCueEncoder() if rgb else CueEncoder()
         self.head = mlp(self.enc.out, N_TARGETS, h=512, n=2, act=nn.ReLU, out_std=0.01)
 
     def forward(self, x):
@@ -35,7 +39,7 @@ class Classifier(nn.Module):
 def train_classifier(data, noise, steps=4000, bs=256, seed=0):
     torch.manual_seed(seed)
     x8, y = data["train"]
-    clf = Classifier().to(x8.device)
+    clf = Classifier(rgb=x8.shape[1] == 3).to(x8.device)
     opt = torch.optim.Adam(clf.parameters(), lr=3e-4)
     for _ in range(steps):
         i = torch.randint(0, len(y), (bs,), device=x8.device)
@@ -67,7 +71,7 @@ class OracleAgent(nn.Module):
         if self.fb == "unitvec":
             # candidate positions: identical across sub-envs except clutter (layout per episode) -> look them up by row
             xy = self._xy
-            v = tok[:, :, N + 1: N + 3]  # (b, K, 2)
+            v = tok[:, :, N + 1 + E.sb: N + 3 + E.sb]  # (b, K, 2)
             has = reached.sum(-1) > 0  # (b, K)
             h = reached.argmax(-1)  # (b, K)
             hxy = xy.gather(1, h[..., None].expand(-1, -1, 2))  # (b, K, 2)
@@ -76,6 +80,9 @@ class OracleAgent(nn.Module):
             cons = ((d * v[:, :, None]).sum(-1) > 0.98) | ~has[..., None]  # (b, K, N)
             ok &= cons.all(1)
         ok |= ~ok.any(-1, keepdim=True)  # nothing consistent left: fall back to the classifier
+        if E.sb:  # a success was observed: retain it
+            won = (tok[:, :, :N] * tok[:, :, N + 1:N + 2]).sum(1) > 0  # (b, N)
+            ok = torch.where(won.any(-1, keepdim=True), won, ok)
         return Categorical(logits=logits.masked_fill(~ok, -1e9))
 
     def motor_mean(self, obs, tfrac, g_onehot, **kw):
@@ -94,9 +101,12 @@ def main():
     p.add_argument("--num_envs", type=int, default=1024)
     p.add_argument("--n", type=int, default=2048)
     p.add_argument("--name", default=None)
+    p.add_argument("--cue", choices=["fmnist", "objimg"], default="fmnist")
     a = p.parse_args()
-    E = MultiAttemptEnv(a.task, a.num_envs, a.K, a.feedback, T_ATT[a.task], GAMMA[a.task])
-    data = load_cues(E.dev)
+    img = a.cue == "objimg"
+    E = MultiAttemptEnv(a.task, a.num_envs, a.K, a.feedback, T_ATT[a.task], GAMMA[a.task],
+                        cue_shape=(3, 64, 64) if img else (1, 28, 28), success_bit=img)
+    data = (obj_cue if img else fmnist_cue).load_cues(E.dev)
     sd = torch.load(a.motor, map_location=E.dev)
     margs = sd["args"]
     motor = PPOAgent("privileged", margs["arch"], E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, margs["K"]).to(E.dev)
@@ -106,7 +116,7 @@ def main():
             own[k] = v
     motor.load_state_dict(own)
     motor.eval()
-    out = LOG_ROOT / "runs" / (a.name or f"icl-{a.task}-oracle-{a.feedback}")
+    out = LOG_ROOT / "runs" / (a.name or f"icl-{a.task}{'-img' if img else ''}-oracle-{a.feedback}")
     out.mkdir(parents=True, exist_ok=True)
     allres = {}
     for noise in (False, True):
@@ -119,14 +129,15 @@ def main():
             agent._xy = E.cand_xy[(E.t == 0).nonzero().squeeze(1)]
             return _base(cue, tok, k)
         agent.goal_dist = gd
-        res = evaluate(agent, E, data, a.n, True, GAMMA[a.task])
+        splits = ("test_shift", "test", "val", "train") if img else ("test", "train")
+        res = evaluate(agent, E, data, a.n, True, GAMMA[a.task], splits=splits)
         tag = "noisyclf" if noise else "cleanclf"
         allres[tag] = res
-        for key in ("test/clean", "test/noisy", "train/clean", "train/noisy"):
+        for key in [f"{sp}/{c}" for sp in splits for c in ("clean", "noisy")]:
             r = res[key]
-            print(f"[oracle {a.feedback} {tag}] {key}: within {[round(x, 3) for x in r['success_within']]} "
+            print(f"[oracle {a.feedback} {tag}] {key}: perf@k {[round(x, 3) for x in r['perf_at_k']]} within {[round(x, 3) for x in r['success_within']]} "
                   f"att {r['mean_attempts']:.2f} goal_acc {r['first_goal_acc']:.3f}", flush=True)
-    json.dump(dict(task=a.task, agent="oracle", feedback=a.feedback, K=a.K, motor=a.motor, results=allres),
+    json.dump(dict(task=a.task, agent="oracle", cue=a.cue, feedback=a.feedback, K=a.K, motor=a.motor, results=allres),
               open(out / "results.json", "w"), indent=1)
 
 

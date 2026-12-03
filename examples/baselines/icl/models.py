@@ -1,5 +1,7 @@
 """Networks for the ICL search agents (PPO and TD3).
 
+GRUEnc (--hist gru): recurrent alternative: Linear(TD -> 64) + ReLU, 1-layer GRU over the k written tokens, output =
+hidden state after token k (zero for k = 0).
 TFEnc: transformer over the attempt tokens (as fashion doors.TFEnc): Linear(TD -> 64), learned CLS token, learned
 positional embeddings for K + 1 slots, 2-layer pre-norm encoder (4 heads, ff 256, no dropout), padding mask for slots
 >= k, output = CLS vector. Raw tokens only (no hand-built ruled-out mask).
@@ -26,6 +28,7 @@ import torch.nn as nn
 from torch.distributions import Categorical, Normal
 
 from fmnist_cue import CueEncoder
+from obj_cue import RGBCueEncoder
 
 
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
@@ -60,14 +63,28 @@ class TFEnc(nn.Module):
         return self.tf(x, src_key_padding_mask=pad)[:, 0]
 
 
+class GRUEnc(nn.Module):
+    out = 64
+
+    def __init__(self, td, K, d=64):
+        super().__init__()
+        self.proj = nn.Linear(td, d)
+        self.gru = nn.GRU(d, d, batch_first=True)
+
+    def forward(self, tok, k):
+        h, _ = self.gru(torch.relu(self.proj(tok)))  # (n, K, d); slots >= k are zero tokens and are not read
+        out = h[torch.arange(len(k), device=tok.device), (k - 1).clamp(min=0, max=tok.shape[1] - 1)]
+        return out * (k > 0).float()[:, None]
+
+
 class HistFeat(nn.Module):
     """Features the goal head (or flat actor) sees: cue (markov) or cue + history (icl)."""
 
-    def __init__(self, agent, td, K):
+    def __init__(self, agent, td, K, cue_shape=(1, 28, 28), hist="tf"):
         super().__init__()
         self.agent, self.K = agent, K
-        self.enc = CueEncoder()
-        self.hist = TFEnc(td, K) if agent == "icl" else None
+        self.enc = CueEncoder() if tuple(cue_shape) == (1, 28, 28) else RGBCueEncoder()
+        self.hist = (TFEnc if hist == "tf" else GRUEnc)(td, K) if agent == "icl" else None
         self.out = self.enc.out + (self.hist.out + 1 if self.hist is not None else 0)
 
     def forward(self, cue, tok, k):
@@ -78,16 +95,16 @@ class HistFeat(nn.Module):
 
 
 class PPOAgent(nn.Module):
-    def __init__(self, agent, arch, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5):
+    def __init__(self, agent, arch, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5, cue_shape=(1, 28, 28), hist="tf"):
         super().__init__()
         self.agent, self.arch, self.N, self.K = agent, arch, N, K
         if arch == "goal":
             self.motor = mlp(obs_dim + N + 1, act_dim, out_std=0.01 * np.sqrt(2))
             if agent != "privileged":
-                self.feat = HistFeat(agent, td, K)
+                self.feat = HistFeat(agent, td, K, cue_shape, hist)
                 self.goal_head = mlp(self.feat.out, N, n=2, out_std=0.01)
         else:
-            self.feat = HistFeat(agent, td, K) if agent != "privileged" else None
+            self.feat = HistFeat(agent, td, K, cue_shape, hist) if agent != "privileged" else None
             if self.feat is not None:
                 self.belief_head = mlp(self.feat.out, N, n=2, out_std=0.01)
             fin = obs_dim + N + 1 + (self.feat.out if self.feat is not None else 0)
