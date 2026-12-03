@@ -164,7 +164,7 @@ class MultiAttemptEnv:
         r_shape += self.gamma * phi_next
         reward = reward + self.shaping * r_shape * (self.active | done).float()
         return dict(reward=reward, success=success, attempt_fail=fail, timeout=fail & timeout, hit=hit, repeat=repeat, ended=ended,
-                    done=done, k_before=k_before, tok_slot=slot, tok_new=tok)
+                    done=done, k_before=k_before, tok_slot=slot, tok_new=tok, phi_end=phi_new)
 
     # ------------------------------------------------------------------ observations
     def priv(self):

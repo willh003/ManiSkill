@@ -1,0 +1,409 @@
+"""End-to-end PPO on image-conditioned PickClutterYCBSearch (K-attempt episodes, attempt_env.MultiAttemptEnv, --cue objimg).
+
+Faithful port of the RollBallDyn hide-ball feedback pipeline (ppo_dyn.py --no_u_slot): the hidden quantity is the
+target object instead of the damping u, and the policy additionally sees an image of the target (possibly noisy /
+viewpoint-shifted, obj_cue.py).
+
+ONE feed-forward network per agent, every weight trained by PPO (no frozen parts, no discrete goal variable, no belief
+bottleneck, no supervised loss reaching the policy):
+  markov  a ~ N(motor([obs, t/T_att, CNN(cue)]), std)                         no memory of earlier attempts
+  icl     a ~ N(motor([obs, t/T_att, CNN(cue), TFEnc(tokens), k/K]), std)     in-context search over attempt tokens
+  probe   belief_probe(features.detach()) -> target logits, cross-entropy in its own optimizer group (diagnostic only:
+          never reaches the policy; reported as probe_acc per attempt)
+Critic (asymmetric, training only): [obs, privileged target obs, t/T_att, k/K, all tokens].
+Token of an ended attempt: [lifted-object one-hot (N) | timeout | success]. Training and evals force all K attempts
+(a success pays its bonus, restores the start state and writes a token; done only after attempt K); --stop_on_success
+for the old mode.
+Reward (as ppo_dyn): Phi every step (potential towards the true target), success pays 1/(1-gamma), an episode that
+ends without success on its last attempt pays Phi_end/(1-gamma).
+Recipe: markov from scratch (60M, lr 3e-4) -> icl --init_from markov/final.pt (same seed; matching tensors copied, the
+motor's new [TFEnc, k/K] input columns start at zero -> same behaviour at init; 100M, lr 1e-4, --critic_warmup_iters 5).
+Eval: deterministic mean action, forced K, perf@k / pass@k / retain / recover on train / val / test / test_shift x noise.
+Outputs: logs/runs/<name>/ (config.json, metrics.jsonl, tb/, checkpoints/{last,final}.pt, results.json); resumes from last.pt.
+"""
+import argparse
+import os
+import resource
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.distributions import Normal
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ppo"))
+from run_logging import LOG_ROOT, RunDir  # noqa: E402
+
+import obj_cue  # noqa: E402
+from attempt_env import MultiAttemptEnv, T_ATT  # noqa: E402
+from fmnist_cue import eval_sets  # noqa: E402
+from models import TFEnc, mlp  # noqa: E402
+from obj_cue import RGBCueEncoder  # noqa: E402
+from ppo_icl import summarize  # noqa: E402
+
+CUE_SHAPE = (3, 64, 64)
+
+
+def ramp(step, r):
+    s0, s1 = r
+    return float(min(1.0, max(0.0, (step - s0) / max(1, s1 - s0))))
+
+
+class ClutterAgent(nn.Module):
+    def __init__(self, agent, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5):
+        super().__init__()
+        assert agent in ("markov", "icl")
+        self.agent, self.N, self.K = agent, N, K
+        self.enc = RGBCueEncoder()
+        self.hist = TFEnc(td, K) if agent == "icl" else None
+        self.feat_dim = self.enc.out + (self.hist.out + 1 if self.hist is not None else 0)
+        self.motor = mlp(obs_dim + 1 + self.feat_dim, act_dim, out_std=0.01 * np.sqrt(2))
+        self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
+        self.probe = mlp(self.feat_dim, N, n=2, out_std=0.01)
+        self.critic = mlp(obs_dim + priv_dim + 2 + K * td, 1, out_std=1.0)
+
+    def feat(self, cue, tok, k):
+        z = [self.enc(cue)]
+        if self.hist is not None:
+            z += [self.hist(tok, k), (k.float() / self.K)[:, None]]
+        return torch.cat(z, -1)
+
+    def mean(self, obs, tfrac, cue, tok, k):
+        """Returns (action mean, probe logits on detached features)."""
+        f = self.feat(cue, tok, k)
+        return self.motor(torch.cat([obs, tfrac[:, None], f], -1)), self.probe(f.detach())
+
+    def value(self, obs, priv, tfrac, kfrac, tok):
+        return self.critic(torch.cat([obs, priv, tfrac[:, None], kfrac[:, None], tok.flatten(1)], -1)).squeeze(-1)
+
+    def dist(self, mean):
+        return Normal(mean, self.logstd.expand_as(mean).exp())
+
+
+def parse():
+    p = argparse.ArgumentParser()
+    p.add_argument("--agent", choices=["markov", "icl"], default="icl")
+    p.add_argument("--feedback", choices=["sparse", "unitvec"], default="sparse")
+    p.add_argument("--K", type=int, default=5)
+    p.add_argument("--T_att", type=int, default=T_ATT["clutter"])
+    p.add_argument("--num_envs", type=int, default=1024)
+    p.add_argument("--num_steps", type=int, default=50)
+    p.add_argument("--total_timesteps", type=int, default=None, help="default 60M markov, 100M icl")
+    p.add_argument("--lr", type=float, default=None, help="default 3e-4 markov, 1e-4 icl")
+    p.add_argument("--gamma", type=float, default=0.98)
+    p.add_argument("--gae_lambda", type=float, default=0.95)
+    p.add_argument("--update_epochs", type=int, default=4)
+    p.add_argument("--num_minibatches", type=int, default=32)
+    p.add_argument("--clip_coef", type=float, default=0.2)
+    p.add_argument("--vf_coef", type=float, default=0.5)
+    p.add_argument("--max_grad_norm", type=float, default=0.5)
+    p.add_argument("--target_kl", type=float, default=0.1)
+    p.add_argument("--shaping", type=float, default=1.0)
+    p.add_argument("--critic_warmup_iters", type=int, default=None, help="default 0 markov, 5 icl")
+    p.add_argument("--init_from", default=None, help="checkpoint of an earlier run (train images only)")
+    p.add_argument("--train_noise", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--noise_ramp", type=float, nargs=2, default=None,
+                   help="cue alpha_max 0->1 between these fractions of training (default markov .05 .3; icl 0 0 = full "
+                        "noise from the start, as its markov init ended)")
+    p.add_argument("--stop_on_success", action="store_true", help="old mode: a success ends the episode")
+    p.add_argument("--eval_every", type=int, default=100)
+    p.add_argument("--eval_n", type=int, default=512)
+    p.add_argument("--eval_splits", nargs="+", default=["val"])
+    p.add_argument("--final_eval_n", type=int, default=2048)
+    p.add_argument("--ckpt_minutes", type=float, default=15)
+    p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--name", default=None)
+    p.add_argument("--final_only", action="store_true")
+    a = p.parse_args()
+    icl = a.agent == "icl"
+    a.total_timesteps = a.total_timesteps or (100_000_000 if icl else 60_000_000)
+    a.lr = a.lr or (1e-4 if icl else 3e-4)
+    a.critic_warmup_iters = 5 if (a.critic_warmup_iters is None and icl) else (a.critic_warmup_iters or 0)
+    a.noise_ramp = a.noise_ramp or ([0.0, 0.0] if icl else [0.05, 0.3])
+    a.name = a.name or f"clutter-img-{a.agent}-s{a.seed}"
+    return a
+
+
+# ---------------------------------------------------------------------- evaluation
+@torch.no_grad()
+def rollout_eval(agent, E, cue, target):
+    """One K-attempt episode per sub-env, deterministic (mean) actions, all K attempts forced."""
+    m, K = len(target), E.K
+    idx = torch.arange(m, device=E.dev)
+    E.active[:] = False
+    E.begin(idx, cue, target)
+    E.active[m:] = False
+    attempt_of = torch.full((E.n,), K + 1.0, device=E.dev)
+    succ_k = torch.zeros(E.n, K, device=E.dev)
+    probe_k = torch.full((E.n, K), float("nan"), device=E.dev)  # probe argmax == target at the start of attempt k
+    first_hit = torch.full((E.n,), -1, dtype=torch.long, device=E.dev)
+    n_fail, n_rep, n_to = (torch.zeros(E.n, device=E.dev) for _ in range(3))
+    for _ in range(K * E.T_att + 1):
+        live = E.active.clone()
+        mean, pl = agent.mean(E.obs, E.t_frac(), E.cue, E.tok, E.k)
+        st = (live & (E.t == 0)).nonzero().squeeze(1)
+        probe_k[st, E.k[st].clamp(max=K - 1)] = (pl[st].argmax(-1) == E.target[st]).float()
+        k0 = E.k.clone()
+        o = E.step(mean)
+        en = live & o["ended"]
+        first_hit = torch.where(en & (k0 == 0) & (first_hit < 0), o["hit"], first_hit)
+        sc = live & o["success"]
+        si = sc.nonzero().squeeze(1)
+        succ_k[si, k0[si].clamp(max=K - 1)] = 1.0
+        attempt_of = torch.where(sc & (attempt_of > K), k0 + 1.0, attempt_of)
+        n_fail += (live & o["attempt_fail"]).float()
+        n_to += (live & o["timeout"]).float()
+        n_rep += (live & o["repeat"]).float()
+        if not E.active.any():
+            break
+    sl = slice(0, m)
+    return dict(attempt_of=attempt_of[sl], succ_k=succ_k[sl], probe_k=probe_k[sl], ret=torch.zeros(m, device=E.dev),
+                n_fail=n_fail[sl], n_rep=n_rep[sl], n_to=n_to[sl], goal_acc=(first_hit[sl] == target).float())
+
+
+@torch.no_grad()
+def evaluate(agent, E, data, n, full, splits, full_splits=()):
+    agent.eval()
+    cont, E.continue_on_success = E.continue_on_success, bool(E.sb)
+    res = {}
+    sets = [x for sp in splits for x in eval_sets(data, n, full=full and sp in full_splits, splits=(sp,))]
+    for key, x, y in sets:
+        parts = [rollout_eval(agent, E, x[i:i + E.n], y[i:i + E.n]) for i in range(0, len(y), E.n)]
+        r = {k: torch.cat([p[k] for p in parts]) for k in parts[0]}
+        res[key] = summarize(r, E.K)
+        res[key]["probe_acc_by_attempt"] = [float(v) for v in torch.nanmean(r["probe_k"], 0).tolist()]
+        del res[key]["mean_return"]
+    E.continue_on_success = cont
+    agent.train()
+    return res
+
+
+# ---------------------------------------------------------------------- main
+def main():
+    args = parse()
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    run = RunDir(str(LOG_ROOT / "runs" / args.name), args)
+    E = MultiAttemptEnv("clutter", args.num_envs, args.K, args.feedback, args.T_att, args.gamma, shaping=args.shaping,
+                        seed=args.seed, cue_shape=CUE_SHAPE, success_bit=not args.stop_on_success)
+    E.continue_on_success = not args.stop_on_success
+    dev = E.dev
+    data = obj_cue.load_cues(dev)
+    agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K).to(dev)
+    print(f"params {sum(p.numel() for p in agent.parameters()) / 1e6:.2f}M; obs {E.obs_dim} act {E.act_dim} TD {E.TD}")
+    if args.init_from:
+        sd = torch.load(args.init_from, map_location=dev)
+        sa = sd.get("args", {})
+        print(f"init_from {args.init_from}: source agent={sa.get('agent')}")
+        own = agent.state_dict()
+        cp, part = [], []
+        for k, v in sd["agent"].items():
+            if k not in own:
+                continue
+            if own[k].shape == v.shape:
+                own[k] = v.clone()
+                cp.append(k)
+            elif k in ("motor.0.weight", "probe.0.weight") and v.shape[0] == own[k].shape[0] and v.shape[1] < own[k].shape[1]:
+                w = torch.zeros_like(own[k])  # new input columns (TFEnc, k/K) are the LAST columns
+                w[:, : v.shape[1]] = v
+                own[k] = w
+                part.append(k)
+        agent.load_state_dict(own)
+        print(f"init_from: copied {len(cp)}, partial {part}, skipped {[k for k in sd['agent'] if k not in cp + part]}")
+    critic_p = list(agent.critic.parameters())
+    probe_p = list(agent.probe.parameters())
+    actor_p = [p_ for n_, p_ in agent.named_parameters() if not (n_.startswith("critic.") or n_.startswith("probe."))]
+    # separate groups so the gradient norm is clipped per group
+    opt = torch.optim.Adam([dict(params=critic_p), dict(params=actor_p), dict(params=probe_p)], lr=args.lr, eps=1e-5)
+
+    T, n = args.num_steps, args.num_envs
+    n_iters = args.total_timesteps // (T * n)
+    it0, gstep = 0, 0
+    ck_last = run.ckpt("last.pt")
+    if args.resume and os.path.exists(ck_last):
+        ck = torch.load(ck_last, map_location=dev)
+        agent.load_state_dict(ck["agent"])
+        opt.load_state_dict(ck["opt"])
+        it0, gstep = ck["iter"], ck["gstep"]
+        print(f"resumed from {ck_last} at iter {it0}")
+    if args.final_only:
+        ck = torch.load(run.ckpt("final.pt") if os.path.exists(run.ckpt("final.pt")) else ck_last, map_location=dev)
+        agent.load_state_dict(ck["agent"])
+        it0 = n_iters
+
+    def save(name, it):
+        tmp = run.ckpt(name + ".tmp")
+        torch.save(dict(agent=agent.state_dict(), opt=opt.state_dict(), iter=it, gstep=gstep, args=vars(args)), tmp)
+        os.replace(tmp, run.ckpt(name))
+
+    z = lambda *s, dt=torch.float: torch.zeros(T, n, *s, dtype=dt, device=dev)  # noqa: E731
+    b_obs, b_priv, b_cue = z(E.obs_dim), z(E.priv_dim), z(*CUE_SHAPE, dt=torch.float16)
+    b_tok, b_k, b_t, b_tgt = z(args.K, E.TD), z(dt=torch.long), z(), z(dt=torch.long)
+    b_a, b_logp, b_r, b_done, b_v = z(E.act_dim), z(), z(), z(), z()
+
+    def amax(step):
+        return ramp(step, [f * args.total_timesteps for f in args.noise_ramp]) if args.train_noise else 0.0
+
+    def restart_training():
+        x, y = E.sample_cues(data["train"], n, amax(gstep))
+        E.begin(torch.arange(n, device=dev), x, y)
+
+    t_start, t_ck = time.time(), time.time()
+    zero_stats = lambda: dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0, phi=0.0, nphi=0,  # noqa: E731
+                              ends_k=torch.zeros(args.K, device=dev), succ_k=torch.zeros(args.K, device=dev),
+                              pass_k=torch.zeros(args.K, device=dev))
+    stats = zero_stats()
+    first_succ = torch.full((n,), args.K + 1, device=dev, dtype=torch.long)
+    if it0 < n_iters:
+        restart_training()
+    for it in range(it0, n_iters):
+        am = amax(gstep)
+        agent.eval()
+        with torch.no_grad():
+            for s in range(T):
+                b_obs[s], b_priv[s], b_cue[s] = E.obs, E.priv(), E.cue.half()
+                b_tok[s], b_k[s], b_t[s], b_tgt[s] = E.tok, E.k, E.t_frac(), E.target
+                mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k)
+                d = agent.dist(mean)
+                a = d.sample()
+                b_a[s], b_logp[s] = a, d.log_prob(a).sum(1)
+                b_v[s] = agent.value(E.obs, b_priv[s], E.t_frac(), E.k_frac(), E.tok)
+                k_before = E.k.clone()
+                o = E.step(a, auto_reset_data=data["train"], alpha_max=am)
+                fail_end = o["done"] & ~o["success"]
+                b_r[s] = (o["success"].float() + args.shaping * o["phi_end"] * fail_end.float()) / (1 - args.gamma) \
+                    + args.shaping * E.phi * (~o["done"]).float()
+                b_done[s] = o["done"].float()
+                gstep += n
+                dn = o["done"]
+                first_succ = torch.where(o["success"] & (first_succ > args.K), k_before + 1, first_succ)
+                en = o["ended"]
+                kb = k_before.clamp(max=args.K - 1)
+                stats["ends_k"].index_add_(0, kb[en], torch.ones_like(kb[en], dtype=torch.float))
+                stats["succ_k"].index_add_(0, kb[en], o["success"][en].float())
+                if dn.any():
+                    fs = first_succ[dn]
+                    stats["pass_k"] += (fs[:, None] <= torch.arange(1, args.K + 1, device=dev)).float().sum(0)
+                    stats["ep"] += dn.sum().item()
+                    stats["att"] += fs.float().sum().item()
+                    first_succ[dn] = args.K + 1
+                stats["fails"] += o["attempt_fail"].sum().item()
+                stats["rep"] += o["repeat"].sum().item()
+                stats["to"] += o["timeout"].sum().item()
+                stats["phi"] += E.phi.mean().item()
+                stats["nphi"] += 1
+            next_v = agent.value(E.obs, E.priv(), E.t_frac(), E.k_frac(), E.tok)
+            adv = torch.zeros_like(b_r)
+            last = torch.zeros(n, device=dev)
+            for s in reversed(range(T)):
+                nv = next_v if s == T - 1 else b_v[s + 1]
+                nonterm = 1.0 - b_done[s]
+                delta = b_r[s] + args.gamma * nv * nonterm - b_v[s]
+                last = delta + args.gamma * args.gae_lambda * nonterm * last
+                adv[s] = last
+            ret = adv + b_v
+        agent.train()
+        B = T * n
+        mb = B // args.num_minibatches
+        fl = lambda x: x.reshape(B, *x.shape[2:])  # noqa: E731
+        f_obs, f_priv, f_cue, f_tok, f_k, f_t, f_tgt = (fl(x) for x in (b_obs, b_priv, b_cue, b_tok, b_k, b_t, b_tgt))
+        f_a, f_lp, f_adv, f_ret = fl(b_a), fl(b_logp), fl(adv), fl(ret)
+        adv_n = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
+        warm = it < args.critic_warmup_iters
+        clipfracs, kl_stop = [], False
+        approx_kl = pg = probe_ce = probe_acc = torch.zeros((), device=dev)
+        for ep in range(args.update_epochs):
+            perm = torch.randperm(B, device=dev)
+            for i0 in range(0, B, mb):
+                j = perm[i0:i0 + mb]
+                loss = torch.zeros((), device=dev)
+                if not warm:
+                    mean, pl = agent.mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j])
+                    logratio = agent.dist(mean).log_prob(f_a[j]).sum(1) - f_lp[j]
+                    ratio = logratio.exp()
+                    with torch.no_grad():
+                        approx_kl = ((ratio - 1) - logratio).mean()
+                        clipfracs.append(((ratio - 1.0).abs() > args.clip_coef).float().mean().item())
+                    a_ = adv_n[j]
+                    pg = torch.max(-a_ * ratio, -a_ * ratio.clamp(1 - args.clip_coef, 1 + args.clip_coef)).mean()
+                    probe_ce = F.cross_entropy(pl, f_tgt[j])  # detached features: trains the probe only
+                    with torch.no_grad():
+                        probe_acc = (pl.argmax(-1) == f_tgt[j]).float().mean()
+                    loss = loss + pg + probe_ce
+                v = agent.value(f_obs[j], f_priv[j], f_t[j], f_k[j].float() / args.K, f_tok[j])
+                v_loss = 0.5 * ((v - f_ret[j]) ** 2).mean()
+                loss = loss + args.vf_coef * v_loss
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                for grp in opt.param_groups:
+                    torch.nn.utils.clip_grad_norm_(grp["params"], args.max_grad_norm)
+                opt.step()
+                if args.target_kl and not warm and approx_kl > args.target_kl:
+                    kl_stop = True
+                    break
+            if kl_stop:
+                break
+        it1 = it + 1
+        if it1 % 10 == 0 or it1 == n_iters:
+            el = time.time() - t_start
+            m = dict(sps=(it1 - it0) * B / el, alpha_max=am, v_loss=v_loss.item(), pg_loss=pg.item(),
+                     approx_kl=approx_kl.item(), clipfrac=float(np.mean(clipfracs)) if clipfracs else 0.0,
+                     probe_ce=float(probe_ce), probe_acc=float(probe_acc), logstd=agent.logstd.mean().item(),
+                     gpu_peak_gb=torch.cuda.max_memory_allocated() / 2**30,
+                     rss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20,
+                     phi_mean=stats["phi"] / max(1, stats["nphi"]), reward_mean=b_r.mean().item())
+            if stats["ep"]:
+                m.update(train_mean_attempts=stats["att"] / stats["ep"])
+                m.update({f"train_pass{k + 1}": v for k, v in enumerate((stats["pass_k"] / stats["ep"]).tolist())})
+            if stats["fails"]:
+                m.update(train_repeat_rate=stats["rep"] / stats["fails"], train_timeout_frac=stats["to"] / stats["fails"])
+            pk = (stats["succ_k"] / stats["ends_k"].clamp(min=1)).tolist()
+            m.update({f"train_perf{k + 1}": v for k, v in enumerate(pk) if stats["ends_k"][k] > 0})
+            stats = zero_stats()
+            if it1 % args.eval_every == 0 or it1 == n_iters:
+                ev = evaluate(agent, E, data, args.eval_n, False, args.eval_splits)
+                for key, r in ev.items():
+                    for mk in ("mean_attempts", "repeat_rate", "timeout_rate", "first_goal_acc"):
+                        m[f"eval/{key}/{mk}"] = r[mk]
+                    for k in range(args.K):
+                        m[f"eval/{key}/perf{k + 1}"] = r["perf_at_k"][k]
+                        m[f"eval/{key}/pass{k + 1}"] = r["success_within"][k]
+                        m[f"eval/{key}/probe{k + 1}"] = r["probe_acc_by_attempt"][k]
+                restart_training()
+                first_succ.fill_(args.K + 1)
+            run.log(gstep, m)
+            msg = (f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} perf1 {m.get('train_perf1', float('nan')):.3f} "
+                   f"perfK {m.get(f'train_perf{args.K}', float('nan')):.3f} passK {m.get(f'train_pass{args.K}', float('nan')):.3f} "
+                   f"rep {m.get('train_repeat_rate', float('nan')):.2f} to {m.get('train_timeout_frac', float('nan')):.2f} "
+                   f"probe {m['probe_acc']:.2f} phi {m['phi_mean']:.3f} a_max {am:.2f} kl {m['approx_kl']:.3f} "
+                   f"logstd {m['logstd']:.2f} gpu {m['gpu_peak_gb']:.1f}G")
+            evs = " ".join(f"{'/'.join(k.split('/')[1:])}:{v:.3f}" for k, v in m.items()
+                           if k.startswith("eval/") and (k.endswith("/perf1") or k.endswith(f"/perf{args.K}")
+                                                         or k.endswith(f"/pass{args.K}")))
+            print(msg + (" | " + evs if evs else ""), flush=True)
+        if time.time() - t_ck > args.ckpt_minutes * 60:
+            save("last.pt", it1)
+            t_ck = time.time()
+    if it0 < n_iters:
+        save("last.pt", n_iters)
+        save("final.pt", n_iters)
+    splits = ("train", "val", "test", "test_shift")
+    res = evaluate(agent, E, data, args.final_eval_n, True, splits, full_splits=("train", "test", "test_shift"))
+    run.save_json("results.json", dict(name=args.name, task="clutter", cue="objimg", agent=args.agent, K=args.K,
+                                        T_att=args.T_att, seed=args.seed, steps=gstep, deterministic=True, results=res))
+    for key in [f"{sp}/{c}" for sp in splits[::-1] for c in ("clean", "noisy")]:
+        r = res[key]
+        print(f"[final] {key}: perf@k {[round(x, 3) for x in r['perf_at_k']]} pass@k "
+              f"{[round(x, 3) for x in r['success_within']]} rep {r['repeat_rate']:.2f} to {r['timeout_rate']:.2f} "
+              f"att1_target {r['first_goal_acc']:.3f} probe {[round(x, 2) for x in r['probe_acc_by_attempt']]}", flush=True)
+    print(f"done in {time.time() - t_start:.0f}s", flush=True)
+
+
+if __name__ == "__main__":
+    main()
