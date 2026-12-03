@@ -53,27 +53,27 @@ def ramp(step, r):
 
 
 class ClutterAgent(nn.Module):
-    def __init__(self, agent, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5):
+    def __init__(self, agent, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5, oracle_cue=False):
         super().__init__()
         assert agent in ("markov", "icl")
-        self.agent, self.N, self.K = agent, N, K
+        self.agent, self.N, self.K, self.oracle_cue = agent, N, K, oracle_cue
         self.enc = RGBCueEncoder()
         self.hist = TFEnc(td, K) if agent == "icl" else None
-        self.feat_dim = self.enc.out + (self.hist.out + 1 if self.hist is not None else 0)
+        self.feat_dim = (N if oracle_cue else self.enc.out) + (self.hist.out + 1 if self.hist is not None else 0)
         self.motor = mlp(obs_dim + 1 + self.feat_dim, act_dim, out_std=0.01 * np.sqrt(2))
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
         self.probe = mlp(self.feat_dim, N, n=2, out_std=0.01)
         self.critic = mlp(obs_dim + priv_dim + 2 + K * td, 1, out_std=1.0)
 
-    def feat(self, cue, tok, k):
-        z = [self.enc(cue)]
+    def feat(self, cue, tok, k, tgt=None):
+        z = [F.one_hot(tgt, self.N).float() if self.oracle_cue else self.enc(cue)]  # oracle_cue: diagnostic only
         if self.hist is not None:
             z += [self.hist(tok, k), (k.float() / self.K)[:, None]]
         return torch.cat(z, -1)
 
-    def mean(self, obs, tfrac, cue, tok, k):
+    def mean(self, obs, tfrac, cue, tok, k, tgt=None):
         """Returns (action mean, probe logits on detached features)."""
-        f = self.feat(cue, tok, k)
+        f = self.feat(cue, tok, k, tgt)
         return self.motor(torch.cat([obs, tfrac[:, None], f], -1)), self.probe(f.detach())
 
     def value(self, obs, priv, tfrac, kfrac, tok):
@@ -118,6 +118,7 @@ def parse():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--name", default=None)
     p.add_argument("--final_only", action="store_true")
+    p.add_argument("--oracle_cue", action="store_true", help="diagnostic: one-hot true target instead of CNN(cue)")
     a = p.parse_args()
     icl = a.agent == "icl"
     a.total_timesteps = a.total_timesteps or (100_000_000 if icl else 60_000_000)
@@ -144,7 +145,7 @@ def rollout_eval(agent, E, cue, target):
     n_fail, n_rep, n_to = (torch.zeros(E.n, device=E.dev) for _ in range(3))
     for _ in range(K * E.T_att + 1):
         live = E.active.clone()
-        mean, pl = agent.mean(E.obs, E.t_frac(), E.cue, E.tok, E.k)
+        mean, pl = agent.mean(E.obs, E.t_frac(), E.cue, E.tok, E.k, E.target)
         st = (live & (E.t == 0)).nonzero().squeeze(1)
         probe_k[st, E.k[st].clamp(max=K - 1)] = (pl[st].argmax(-1) == E.target[st]).float()
         k0 = E.k.clone()
@@ -195,7 +196,7 @@ def main():
     E.continue_on_success = not args.stop_on_success
     dev = E.dev
     data = obj_cue.load_cues(dev)
-    agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K).to(dev)
+    agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, oracle_cue=args.oracle_cue).to(dev)
     print(f"params {sum(p.numel() for p in agent.parameters()) / 1e6:.2f}M; obs {E.obs_dim} act {E.act_dim} TD {E.TD}")
     if args.init_from:
         sd = torch.load(args.init_from, map_location=dev)
@@ -269,7 +270,7 @@ def main():
             for s in range(T):
                 b_obs[s], b_priv[s], b_cue[s] = E.obs, E.priv(), E.cue.half()
                 b_tok[s], b_k[s], b_t[s], b_tgt[s] = E.tok, E.k, E.t_frac(), E.target
-                mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k)
+                mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k, E.target)
                 d = agent.dist(mean)
                 a = d.sample()
                 b_a[s], b_logp[s] = a, d.log_prob(a).sum(1)
@@ -324,7 +325,7 @@ def main():
                 j = perm[i0:i0 + mb]
                 loss = torch.zeros((), device=dev)
                 if not warm:
-                    mean, pl = agent.mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j])
+                    mean, pl = agent.mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j], f_tgt[j])
                     logratio = agent.dist(mean).log_prob(f_a[j]).sum(1) - f_lp[j]
                     ratio = logratio.exp()
                     with torch.no_grad():
