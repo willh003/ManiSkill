@@ -45,7 +45,7 @@ from obj_cue import RGBCueEncoder  # noqa: E402
 from ppo_icl import summarize  # noqa: E402
 
 CUE_SHAPE = (3, 64, 64)
-CUE_INPUTS = ("image", "index", "index+image", "vae")
+CUE_INPUTS = ("image", "index", "index+image", "vae", "resnet50", "resnet18")
 
 
 def ramp(step, r):
@@ -54,14 +54,14 @@ def ramp(step, r):
 
 
 class ClutterAgent(nn.Module):
-    def __init__(self, agent, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5, cue_input="image"):
+    def __init__(self, agent, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5, cue_input="image", resnet_res=64):
         super().__init__()
         assert agent in ("markov", "icl") and cue_input in CUE_INPUTS
         self.agent, self.N, self.K, self.cue_input = agent, N, K, cue_input
         self.probe_aux = False  # True: the probe's CE also trains the shared features (aux loss)
-        self.enc = RGBCueEncoder()
+        self.enc = obj_cue.ResNetCueEncoder(res=resnet_res, arch=cue_input) if cue_input.startswith("resnet") else RGBCueEncoder()
         self.vae = None
-        cue_dim = {"image": self.enc.out, "index": N, "index+image": N + self.enc.out}.get(cue_input)
+        cue_dim = {"image": self.enc.out, "resnet50": self.enc.out, "resnet18": self.enc.out, "index": N, "index+image": N + self.enc.out}.get(cue_input)
         if cue_input == "vae":  # frozen pretrained encoder (train_cue_vae.py); z = normalised posterior mean
             ck = torch.load(obj_cue.DATA / "cue_vae.pt", map_location="cpu")
             self.vae = obj_cue.CueVAE(ck["z_dim"])
@@ -79,7 +79,7 @@ class ClutterAgent(nn.Module):
 
     def feat(self, cue, tok, k, tgt=None):
         ci = self.cue_input
-        if ci == "image":
+        if ci in ("image", "resnet50", "resnet18"):
             z = [self.enc(cue)]
         elif ci == "index":  # true target index (sanity check)
             z = [F.one_hot(tgt, self.N).float()]
@@ -144,11 +144,14 @@ def parse():
                    help="from-scratch runs: motor's CNN(cue) input columns start at zero (no per-image input noise at init)")
     p.add_argument("--enc_mode", choices=["joint", "group", "frozen"], default="joint",
                    help="CNN: joint = in the actor optimizer group; group = own group (own grad clip); frozen = diagnostic")
+    p.add_argument("--resnet_res", type=int, default=64, help="--cue_input resnet*: input resolution (cue resized from 64)")
+    p.add_argument("--backbone_lr_scale", type=float, default=0.1, help="--cue_input resnet*: backbone lr = lr * this (own optimizer group)")
     p.add_argument("--probe_aux", type=float, default=0.0, help=">0: target CE on NON-detached features with this weight (aux loss)")
     p.add_argument("--blind_cue", action="store_true", help="diagnostic: cue image zeroed (policy cue-blind)")
     p.add_argument("--cue_input", choices=CUE_INPUTS, default="image",
                    help="motor's goal input: image = CNN(cue) trained by PPO; index = one-hot true target (sanity check); "
-                        "index+image = both; vae = frozen pretrained VAE posterior mean of the cue (train_cue_vae.py)")
+                        "index+image = both; vae = frozen pretrained VAE posterior mean of the cue (train_cue_vae.py); resnet50 / resnet18 = "
+                        "ImageNet-pretrained backbone fine-tuned by PPO (lr * --backbone_lr_scale)")
     a = p.parse_args()
     icl = a.agent == "icl"
     a.total_timesteps = a.total_timesteps or (100_000_000 if icl else 60_000_000)
@@ -226,7 +229,7 @@ def main():
     E.continue_on_success = not args.stop_on_success
     dev = E.dev
     data = obj_cue.load_cues(dev)
-    agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, cue_input=args.cue_input).to(dev)
+    agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, cue_input=args.cue_input, resnet_res=args.resnet_res).to(dev)
     agent.probe_aux = args.probe_aux > 0
     print(f"params {sum(p.numel() for p in agent.parameters()) / 1e6:.2f}M; obs {E.obs_dim} act {E.act_dim} TD {E.TD}")
     if args.cue_zero_init and not args.init_from and args.cue_input == "image":
@@ -257,9 +260,11 @@ def main():
     if args.enc_mode == "frozen":
         for q in enc_p:
             q.requires_grad_(False)
-    skip = ("critic.", "probe.") + (("enc.",) if args.enc_mode != "joint" else ())
+    skip = ("critic.", "probe.", "enc.backbone.") + (("enc.",) if args.enc_mode != "joint" else ())
     actor_p = [p_ for n_, p_ in agent.named_parameters() if not n_.startswith(skip)]
     groups = [dict(params=critic_p), dict(params=actor_p), dict(params=probe_p)]
+    if args.cue_input.startswith("resnet"):  # pretrained backbone: fine-tuned with its own (smaller) lr and grad clip
+        groups.append(dict(params=list(agent.enc.backbone.parameters()), lr=args.lr * args.backbone_lr_scale))
     if args.enc_mode == "group":
         groups.append(dict(params=enc_p))
     # separate groups so the gradient norm is clipped per group

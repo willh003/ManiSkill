@@ -39,6 +39,42 @@ class RGBCueEncoder(nn.Module):
         return self.fc(self.conv(x - 0.5).flatten(1))
 
 
+class ResNetCueEncoder(nn.Module):
+    """ImageNet-pretrained ResNet-50 / ResNet-18 backbone (fine-tuned, not frozen) + the same head as RGBCueEncoder
+    (Linear(2048 or 512, feat) + LayerNorm + Tanh). Input x in [0,1] at 64x64, optionally resized to `res`, ImageNet-normalised.
+    BatchNorm layers always use the pretrained running statistics (eval mode; their affine weights still train), since
+    PPO minibatches are highly correlated. The backbone runs under bf16 autocast to fit fine-tuning memory.
+    Weights: data/objimg/resnet50-11ad3fa6.pth (IMAGENET1K_V2) / resnet18-f37072fd.pth (IMAGENET1K_V1) (torchvision; copied by hand to clusters)."""
+
+    WEIGHTS = {"resnet50": ("resnet50-11ad3fa6.pth", 2048), "resnet18": ("resnet18-f37072fd.pth", 512)}
+
+    def __init__(self, feat=50, res=64, arch="resnet50"):
+        super().__init__()
+        import torchvision.models as tvm
+        self.out, self.res = feat, res
+        fn, dim = self.WEIGHTS[arch]
+        self.backbone = getattr(tvm, arch)(weights=None)
+        self.backbone.load_state_dict(torch.load(DATA / fn, map_location="cpu"))
+        self.backbone.fc = nn.Identity()
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+        self.fc = nn.Sequential(nn.Linear(dim, feat), nn.LayerNorm(feat), nn.Tanh())
+
+    def train(self, mode=True):
+        super().train(mode)
+        for m in self.backbone.modules():
+            if isinstance(m, nn.BatchNorm2d):
+                m.eval()
+        return self
+
+    def forward(self, x):
+        if self.res != x.shape[-1]:
+            x = nn.functional.interpolate(x, size=(self.res, self.res), mode="bilinear", align_corners=False)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            h = self.backbone((x - self.mean) / self.std)
+        return self.fc(h.float())
+
+
 class CueVAE(nn.Module):
     """Conv VAE on 3x64x64 cue images (train_cue_vae.py). encode() -> posterior mean (z_dim); used frozen as cue features."""
 
