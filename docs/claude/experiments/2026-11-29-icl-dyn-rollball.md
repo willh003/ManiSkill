@@ -475,3 +475,27 @@ Each cell is perf@1 / perf@5. The "clean" column uses n = 2048.
   3. Evals run in the same job after training:
      - `eval_perf_dyn.py --regions comp2_train comp2_val comp_test`, true u;
      - for the u-input arms, also `--u_noise .1` and `--u_noise .3`, since the 1-factor check showed .1 is inside the policy's tolerance.
+
+### 2026-12-02: launch, semantic vs physics feedback (extrapolation split, ball hidden)
+Question: can ICL search with semantic feedback (did it work / which way it missed) as well as with physics feedback (how the ball slowed down, with no outcome information, RMA-style system ID), or with both?
+
+Every token also carries the strike (release speed and angle). With one strike per attempt (a retouch fails the attempt), the token is the only channel between attempts.
+
+| arm | `--feedback` | token |
+|---|---|---|
+| success (`icl-hide-fbsucc`) | `success` | success, release speed, release angle, off, timeout |
+| direction (`icl-hide`, existing runs) | `binary` | long, left, success, release speed, release angle, off, timeout |
+| physics (`icl-hide-fbphys`) | `physics` | ball speed .25 s and .5 s after release, release speed, release angle (no success, direction, off-table or timeout) |
+| physics + direction (`icl-hide-fbbinphys`) | `binary_physics` | binary token + the two speeds |
+
+- **Implementation.** `RollBallDyn.physics_feedback()` samples the speed at `GLIMPSE_STEPS = (5, 10)` control steps after release, using `elapsed_steps − rel_step`. A sample the ball never reached is 0.
+- **Check** (Markov-hide rollouts on wide): (v_release − v(t))/t vs the true deceleration has corr 1.000 and ratio 1.02–1.03. So the physics token identifies the damping exactly after one attempt. The policy still has to map it to a strike outside the training range.
+- **Recipe**, the same as `icl-hide`:
+  - init from `markov-hide-s{s}`, 100M steps, lr 1e-4, critic warmup 5;
+  - forced K attempts;
+  - mean-action `eval_perf_dyn.py` at the end of the job.
+- **`--init_from` change.** When the token width differs, the critic's first layer now copies the obs/u/t/k head and the live-ball tail, and zeroes the token columns. Before, it copied the leading columns blindly. The motor's token features start at zero as before.
+- **Jobs (Tillicum):**
+  - fbsucc: 557998 / 557999 / 558000;
+  - fbphys: 558001 / 558002 / 558003;
+  - fbbinphys: 558004 / 558005 / 558006.
