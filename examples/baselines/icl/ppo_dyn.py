@@ -393,7 +393,9 @@ def main():
 
     t_start, t_ck = time.time(), time.time()
     zero_stats = lambda: dict(ep=0, succ=0.0, att=0.0, ends=0, asucc=0.0, dist=0.0, to=0.0, off=0.0,
-                              ends_k=torch.zeros(args.K, device=dev), succ_k=torch.zeros(args.K, device=dev))
+                              ends_k=torch.zeros(args.K, device=dev), succ_k=torch.zeros(args.K, device=dev),
+                              pass_k=torch.zeros(args.K, device=dev))
+    first_succ = torch.full((args.num_envs,), args.K + 1, device=dev, dtype=torch.long)  # first successful attempt
     stats = zero_stats()
     if it0 < n_iters:
         restart_training()
@@ -421,7 +423,11 @@ def main():
             b_r[s], b_done[s] = r, o["done"].float()
             gstep += n
             d = o["done"]
+            first_succ = torch.where(o["success"] & (first_succ > args.K), k_before + 1, first_succ)
             if d.any():
+                fs = first_succ[d]
+                stats["pass_k"] += (fs[:, None] <= torch.arange(1, args.K + 1, device=dev)).float().sum(0)
+                first_succ[d] = args.K + 1
                 stats["ep"] += d.sum().item()
                 stats["succ"] += (d & o["success"]).sum().item()
                 stats["att"] += torch.where(o["success"], k_before + 1, torch.full_like(k_before, args.K + 1))[d].float().sum().item()
@@ -498,6 +504,7 @@ def main():
                      rss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, reward_mean=b_r.mean().item())
             if stats["ep"]:
                 m.update(train_success=stats["succ"] / stats["ep"], train_mean_attempts=stats["att"] / stats["ep"])
+                m.update({f"train_pass{k + 1}": v for k, v in enumerate((stats["pass_k"] / stats["ep"]).tolist())})
             if stats["ends"]:
                 pk = (stats["succ_k"] / stats["ends_k"].clamp(min=1)).tolist()  # training perf@k (per attempt index)
                 m.update({f"train_perf{k + 1}": v for k, v in enumerate(pk) if stats["ends_k"][k] > 0})
@@ -511,8 +518,12 @@ def main():
                     m[f"eval/{reg}/first"] = r["perf_at_k"][0]
                     m[f"eval/{reg}/last"] = r["perf_at_k"][-1]  # perf@K
                     m[f"eval/{reg}/success"] = r["success_within"][-1]  # pass@K
+                    for k in range(args.K):
+                        m[f"eval/{reg}/perf{k + 1}"] = r["perf_at_k"][k]
+                        m[f"eval/{reg}/pass{k + 1}"] = r["success_within"][k]
                     m[f"eval/{reg}/dist1"] = r["dist_by_attempt"][0]
                 restart_training()
+                first_succ[:] = args.K + 1
             run.log(gstep, m)
             msg = (f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} perf1 {m.get('train_perf1', float('nan')):.3f} perfK {m.get(f'train_perf{args.K}', float('nan')):.3f} "
                    f"att {m.get('train_mean_attempts', float('nan')):.2f} dist {m.get('train_final_dist', float('nan')):.3f} "
