@@ -118,6 +118,8 @@ def parse():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--name", default=None)
     p.add_argument("--final_only", action="store_true")
+    p.add_argument("--cue_zero_init", action=argparse.BooleanOptionalAction, default=False,
+                   help="from-scratch runs: motor's CNN(cue) input columns start at zero (no per-image input noise at init)")
     p.add_argument("--oracle_cue", action="store_true", help="diagnostic: one-hot true target instead of CNN(cue)")
     a = p.parse_args()
     icl = a.agent == "icl"
@@ -198,6 +200,9 @@ def main():
     data = obj_cue.load_cues(dev)
     agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, oracle_cue=args.oracle_cue).to(dev)
     print(f"params {sum(p.numel() for p in agent.parameters()) / 1e6:.2f}M; obs {E.obs_dim} act {E.act_dim} TD {E.TD}")
+    if args.cue_zero_init and not args.init_from and not args.oracle_cue:
+        with torch.no_grad():
+            agent.motor[0].weight[:, E.obs_dim + 1: E.obs_dim + 1 + agent.enc.out] = 0.0
     if args.init_from:
         sd = torch.load(args.init_from, map_location=dev)
         sa = sd.get("args", {})
