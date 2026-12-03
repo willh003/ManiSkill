@@ -120,6 +120,8 @@ def parse():
     p.add_argument("--final_only", action="store_true")
     p.add_argument("--cue_zero_init", action=argparse.BooleanOptionalAction, default=False,
                    help="from-scratch runs: motor's CNN(cue) input columns start at zero (no per-image input noise at init)")
+    p.add_argument("--enc_mode", choices=["joint", "group", "frozen"], default="joint",
+                   help="CNN: joint = in the actor optimizer group; group = own group (own grad clip); frozen = diagnostic")
     p.add_argument("--oracle_cue", action="store_true", help="diagnostic: one-hot true target instead of CNN(cue)")
     a = p.parse_args()
     icl = a.agent == "icl"
@@ -224,9 +226,17 @@ def main():
         print(f"init_from: copied {len(cp)}, partial {part}, skipped {[k for k in sd['agent'] if k not in cp + part]}")
     critic_p = list(agent.critic.parameters())
     probe_p = list(agent.probe.parameters())
-    actor_p = [p_ for n_, p_ in agent.named_parameters() if not (n_.startswith("critic.") or n_.startswith("probe."))]
+    enc_p = list(agent.enc.parameters())
+    if args.enc_mode == "frozen":
+        for q in enc_p:
+            q.requires_grad_(False)
+    skip = ("critic.", "probe.") + (("enc.",) if args.enc_mode != "joint" else ())
+    actor_p = [p_ for n_, p_ in agent.named_parameters() if not n_.startswith(skip)]
+    groups = [dict(params=critic_p), dict(params=actor_p), dict(params=probe_p)]
+    if args.enc_mode == "group":
+        groups.append(dict(params=enc_p))
     # separate groups so the gradient norm is clipped per group
-    opt = torch.optim.Adam([dict(params=critic_p), dict(params=actor_p), dict(params=probe_p)], lr=args.lr, eps=1e-5)
+    opt = torch.optim.Adam(groups, lr=args.lr, eps=1e-5)
 
     T, n = args.num_steps, args.num_envs
     n_iters = args.total_timesteps // (T * n)
@@ -347,8 +357,8 @@ def main():
                 loss = loss + args.vf_coef * v_loss
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                for grp in opt.param_groups:
-                    torch.nn.utils.clip_grad_norm_(grp["params"], args.max_grad_norm)
+                gnorm = [float(torch.nn.utils.clip_grad_norm_(grp["params"], args.max_grad_norm)) for grp in opt.param_groups]
+                motor_gn = float(torch.nn.utils.get_total_norm([q.grad for q in agent.motor.parameters() if q.grad is not None]))
                 opt.step()
                 if args.target_kl and not warm and approx_kl > args.target_kl:
                     kl_stop = True
@@ -358,7 +368,7 @@ def main():
         it1 = it + 1
         if it1 % 10 == 0 or it1 == n_iters:
             el = time.time() - t_start
-            m = dict(sps=(it1 - it0) * B / el, alpha_max=am, v_loss=v_loss.item(), pg_loss=pg.item(),
+            m = dict(sps=(it1 - it0) * B / el, alpha_max=am, grad_norms=gnorm, motor_grad_norm=motor_gn, v_loss=v_loss.item(), pg_loss=pg.item(),
                      approx_kl=approx_kl.item(), clipfrac=float(np.mean(clipfracs)) if clipfracs else 0.0,
                      probe_ce=float(probe_ce), probe_acc=float(probe_acc), logstd=agent.logstd.mean().item(),
                      gpu_peak_gb=torch.cuda.max_memory_allocated() / 2**30,
@@ -388,6 +398,7 @@ def main():
                    f"perfK {m.get(f'train_perf{args.K}', float('nan')):.3f} passK {m.get(f'train_pass{args.K}', float('nan')):.3f} "
                    f"rep {m.get('train_repeat_rate', float('nan')):.2f} to {m.get('train_timeout_frac', float('nan')):.2f} "
                    f"probe {m['probe_acc']:.2f} phi {m['phi_mean']:.3f} a_max {am:.2f} kl {m['approx_kl']:.3f} "
+                   f"gn {'/'.join(f'{g:.2f}' for g in gnorm)} mgn {motor_gn:.2f} "
                    f"logstd {m['logstd']:.2f} gpu {m['gpu_peak_gb']:.1f}G")
             evs = " ".join(f"{'/'.join(k.split('/')[1:])}:{v:.3f}" for k, v in m.items()
                            if k.startswith("eval/") and (k.endswith("/perf1") or k.endswith(f"/perf{args.K}")
