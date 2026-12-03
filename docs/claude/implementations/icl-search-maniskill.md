@@ -128,3 +128,32 @@ One network with no frozen parts and no separate motor.
   - Markov: `--agent markov --init_from <privileged>/final.pt --total_timesteps 20000000`
   - ICL: `--agent icl --init_from <markov same seed>/final.pt --lr 1e-4 --total_timesteps 30000000`
 - **Plot.** `plot_dyn.py`. Results are in `experiments/2026-11-29-icl-dyn-rollball.md`.
+
+## Image-conditioned clutter (`--cue objimg`, 2026-12-03)
+The cue is a rendered image of the target object itself, which replaces the FMNIST class cue. The env (`PickClutterYCBSearch-v1`, 5 objects) is unchanged.
+- **Data.** `render_obj_cues.py` renders offline with plain SAPIEN in about 10 s locally, writing `data/objimg/objimg64.npz` (gitignored, about 12 MB; copy it to clusters by hand) and a contact sheet `objimg64_sheet.png`.
+  - Each image shows one object alone on a surface, 64×64 RGB. Object yaw, camera azimuth, elevation and distance, look-at jitter, surface colour and lighting are all random.
+  - The label is the target index (MODEL_IDS order).
+  - Splits come from disjoint seeds:
+    - train: 1000 per object;
+    - val: 200 per object;
+    - test: 500 per object, same distribution, held-out images;
+    - test_shift: 500 per object, with held-out near-top-down views (elevation 60–85° vs 15–60°) and held-out saturated surface colours.
+- **Code.**
+  - `obj_cue.py` provides `load_cues` and `RGBCueEncoder` (DrQ-style, 3×64×64 → 50).
+  - Noise and eval sets reuse `fmnist_cue.add_noise` / `eval_sets`.
+- **Difficulty.** Measured with a supervised classifier (`oracle.train_classifier`):
+
+  | classifier | test, clean | test, α=.75 | test_shift, clean | test_shift, α=.75 |
+  |---|---|---|---|---|
+  | clean-trained | 0.99 | 0.24 | 0.58 | 0.20 |
+  | noise-trained | 0.99 | 0.87 | 0.74 | 0.78 |
+
+  So held-out images from the train distribution are easy. Ambiguity comes from the per-episode noise α and from the test_shift split.
+- **Forced-K episodes** (default for objimg; `--stop_on_success` gives the old mode, which stays the default for fmnist).
+  - A success also ends only the attempt: it pays +1, the start is restored, and a token is written. The episode always runs K attempts.
+  - Tokens get a success bit: `[hit one-hot | timeout | success | fb]`.
+  - The eval reports perf@k (`perf_at_k`), pass@k (`success_within`), and retain / recover.
+- **Memory.** `--hist gru` (`models.GRUEnc`) runs a GRU over the k written attempt tokens. `--hist tf` is the transformer.
+- **Oracle.** `oracle.py --cue objimg` uses the classifier plus elimination, and repeats a success it has observed.
+- **Final eval.** Splits train / val / test / test_shift. The full α sweep runs on train, test and test_shift.
