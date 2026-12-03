@@ -45,6 +45,7 @@ from obj_cue import RGBCueEncoder  # noqa: E402
 from ppo_icl import summarize  # noqa: E402
 
 CUE_SHAPE = (3, 64, 64)
+CUE_INPUTS = ("image", "index", "index+image", "vae")
 
 
 def ramp(step, r):
@@ -53,21 +54,41 @@ def ramp(step, r):
 
 
 class ClutterAgent(nn.Module):
-    def __init__(self, agent, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5, oracle_cue=False):
+    def __init__(self, agent, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5, cue_input="image"):
         super().__init__()
-        assert agent in ("markov", "icl")
-        self.agent, self.N, self.K, self.oracle_cue = agent, N, K, oracle_cue
+        assert agent in ("markov", "icl") and cue_input in CUE_INPUTS
+        self.agent, self.N, self.K, self.cue_input = agent, N, K, cue_input
         self.probe_aux = False  # True: the probe's CE also trains the shared features (aux loss)
         self.enc = RGBCueEncoder()
+        self.vae = None
+        cue_dim = {"image": self.enc.out, "index": N, "index+image": N + self.enc.out}.get(cue_input)
+        if cue_input == "vae":  # frozen pretrained encoder (train_cue_vae.py); z = normalised posterior mean
+            ck = torch.load(obj_cue.DATA / "cue_vae.pt", map_location="cpu")
+            self.vae = obj_cue.CueVAE(ck["z_dim"])
+            self.vae.load_state_dict(ck["state_dict"])
+            self.vae.requires_grad_(False)
+            self.register_buffer("z_mean", ck["z_mean"])
+            self.register_buffer("z_std", ck["z_std"])
+            cue_dim = ck["z_dim"]
         self.hist = TFEnc(td, K) if agent == "icl" else None
-        self.feat_dim = (N if oracle_cue else self.enc.out) + (self.hist.out + 1 if self.hist is not None else 0)
+        self.feat_dim = cue_dim + (self.hist.out + 1 if self.hist is not None else 0)
         self.motor = mlp(obs_dim + 1 + self.feat_dim, act_dim, out_std=0.01 * np.sqrt(2))
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
         self.probe = mlp(self.feat_dim, N, n=2, out_std=0.01)
         self.critic = mlp(obs_dim + priv_dim + 2 + K * td, 1, out_std=1.0)
 
     def feat(self, cue, tok, k, tgt=None):
-        z = [F.one_hot(tgt, self.N).float() if self.oracle_cue else self.enc(cue)]  # oracle_cue: diagnostic only
+        ci = self.cue_input
+        if ci == "image":
+            z = [self.enc(cue)]
+        elif ci == "index":  # true target index (sanity check)
+            z = [F.one_hot(tgt, self.N).float()]
+        elif ci == "index+image":
+            z = [F.one_hot(tgt, self.N).float(), self.enc(cue)]
+        else:  # vae
+            with torch.no_grad():
+                self.vae.eval()
+                z = [(self.vae.encode(cue)[0] - self.z_mean) / self.z_std]
         if self.hist is not None:
             z += [self.hist(tok, k), (k.float() / self.K)[:, None]]
         return torch.cat(z, -1)
@@ -125,7 +146,9 @@ def parse():
                    help="CNN: joint = in the actor optimizer group; group = own group (own grad clip); frozen = diagnostic")
     p.add_argument("--probe_aux", type=float, default=0.0, help=">0: target CE on NON-detached features with this weight (aux loss)")
     p.add_argument("--blind_cue", action="store_true", help="diagnostic: cue image zeroed (policy cue-blind)")
-    p.add_argument("--oracle_cue", action="store_true", help="diagnostic: one-hot true target instead of CNN(cue)")
+    p.add_argument("--cue_input", choices=CUE_INPUTS, default="image",
+                   help="motor's goal input: image = CNN(cue) trained by PPO; index = one-hot true target (sanity check); "
+                        "index+image = both; vae = frozen pretrained VAE posterior mean of the cue (train_cue_vae.py)")
     a = p.parse_args()
     icl = a.agent == "icl"
     a.total_timesteps = a.total_timesteps or (100_000_000 if icl else 60_000_000)
@@ -203,10 +226,10 @@ def main():
     E.continue_on_success = not args.stop_on_success
     dev = E.dev
     data = obj_cue.load_cues(dev)
-    agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, oracle_cue=args.oracle_cue).to(dev)
+    agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, cue_input=args.cue_input).to(dev)
     agent.probe_aux = args.probe_aux > 0
     print(f"params {sum(p.numel() for p in agent.parameters()) / 1e6:.2f}M; obs {E.obs_dim} act {E.act_dim} TD {E.TD}")
-    if args.cue_zero_init and not args.init_from and not args.oracle_cue:
+    if args.cue_zero_init and not args.init_from and args.cue_input == "image":
         with torch.no_grad():
             agent.motor[0].weight[:, E.obs_dim + 1: E.obs_dim + 1 + agent.enc.out] = 0.0
     if args.init_from:

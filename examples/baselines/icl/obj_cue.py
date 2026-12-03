@@ -39,6 +39,32 @@ class RGBCueEncoder(nn.Module):
         return self.fc(self.conv(x - 0.5).flatten(1))
 
 
+class CueVAE(nn.Module):
+    """Conv VAE on 3x64x64 cue images (train_cue_vae.py). encode() -> posterior mean (z_dim); used frozen as cue features."""
+
+    def __init__(self, z_dim=32):
+        super().__init__()
+        self.z_dim = z_dim
+        c = lambda i, o: [nn.Conv2d(i, o, 4, 2, 1), nn.ReLU()]  # noqa: E731
+        self.enc = nn.Sequential(*c(3, 32), *c(32, 64), *c(64, 128), *c(128, 256), nn.Flatten())  # 64->32->16->8->4
+        self.mu, self.logvar = nn.Linear(256 * 16, z_dim), nn.Linear(256 * 16, z_dim)
+        d = lambda i, o: [nn.ConvTranspose2d(i, o, 4, 2, 1), nn.ReLU()]  # noqa: E731
+        self.fc = nn.Linear(z_dim, 256 * 16)
+        self.dec = nn.Sequential(*d(256, 128), *d(128, 64), *d(64, 32), nn.ConvTranspose2d(32, 3, 4, 2, 1))
+
+    def encode(self, x):
+        h = self.enc(x - 0.5)
+        return self.mu(h), self.logvar(h)
+
+    def decode(self, z):
+        return torch.sigmoid(self.dec(self.fc(z).view(-1, 256, 4, 4)))
+
+    def forward(self, x):
+        mu, lv = self.encode(x)
+        z = mu + torch.randn_like(mu) * (0.5 * lv).exp()
+        return self.decode(z), mu, lv
+
+
 if __name__ == "__main__":
     for s, (x, y) in load_cues("cpu").items():
         print(s, tuple(x.shape), torch.bincount(y).tolist())
