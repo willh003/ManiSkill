@@ -156,9 +156,10 @@ def parse():
     p.add_argument("--hide_ball", action="store_true",
                    help="the policy sees the ball live until the release and frozen at its release-time state after "
                         "it (never sees it roll); the critic still gets the live ball state")
-    p.add_argument("--feedback", choices=["full", "binary"], default="full",
+    p.add_argument("--feedback", choices=["full", "binary", "success", "physics", "binary_physics"], default="full",
                    help="attempt token: full = final ball-goal xy + release speed; binary = long/left/success bits + "
-                        "release speed and angle (no metric miss distance)")
+                        "release speed and angle (no metric miss distance); success = success bit + strike; physics = "
+                        "ball speed .25 s / .5 s after release + strike (no success or direction); binary_physics = both")
     p.add_argument("--curve", type=float, default=None,
                    help="two-factor regions: heading turn rate (rad/s) at |u2| = 1 (env default CURVE = 0.4); used in "
                         "training and every eval")
@@ -339,10 +340,13 @@ def main():
                 w[:, : v.shape[1]] = v
                 own[k] = w
                 part.append(k)
-            elif k == "critic.0.weight":  # critic input grew (tokens): copy obs/u/t/k columns, zero the rest
-                c = min(v.shape[1], own[k].shape[1])
+            elif k == "critic.0.weight":  # token width differs: copy the obs/u/t/k head and the live-ball tail, zero tokens
+                cs, src_cs = agent.cs_dim, (6 if sa.get("hide_ball") else 0)
+                head = own[k].shape[1] - args.K * E.TD - cs
                 w = torch.zeros_like(own[k])
-                w[:, :c] = v[:, :c]
+                w[:, :head] = v[:, :head]
+                if cs and src_cs == cs:
+                    w[:, -cs:] = v[:, -cs:]
                 own[k] = w
                 part.append(k)
         agent.load_state_dict(own)

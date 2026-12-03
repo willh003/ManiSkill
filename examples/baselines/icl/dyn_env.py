@@ -11,6 +11,10 @@ Token of a failed attempt (what the robot saw, no privileged info):
 --feedback binary (with --hide_ball): token = [long, left, success, release speed, release angle, fell off, timed out]
   (dyn_env.TD_BINARY): which side of the goal the ball stopped on (0/1 each), whether it was a success, and the strike
   itself; no metric distance, so the damping can only be bracketed by searching (harder / softer).
+--feedback success: [success, release speed, release angle, fell off, timed out] (semantic, no direction).
+--feedback physics: [ball speed 0.25 s and 0.5 s after release, release speed, release angle] (RMA-style: the damping is
+  observable from how the ball slows; no success, direction, off-table or timeout information).
+--feedback binary_physics: the binary token + the two speeds.
 Reward (training): as attempt_env.py: 1[success] (+ potential-based shaping); ppo_dyn --reward dense instead uses
 success/(1-gamma) + shaping * Phi'.
 
@@ -24,6 +28,7 @@ import mani_skill.envs  # noqa: F401  (registers RollBallDyn-v1)
 
 TD = 5
 TD_BINARY = 7
+FEEDBACK_TD = {"full": TD, "binary": TD_BINARY, "success": 5, "physics": 4, "binary_physics": TD_BINARY + 2}
 # |u| ranges; u = sign * U(lo, hi), or uniform over a union of |u| windows (list of (lo, hi)).
 # Extrapolation split: train narrow/wide, val 0.7-0.8, test 0.8-1.0 (test needs stronger strikes than any train u).
 # Interpolation split (win_*): train on windows spanning the whole range, val / test in the gaps between them, so every
@@ -84,10 +89,10 @@ class MultiAttemptDynEnv:
         self.env = gym.make("RollBallDyn-v1", num_envs=num_envs, obs_mode="state", reward_mode="normalized_dense",
                             sim_backend="gpu", **(sim_kwargs or {})).unwrapped
         self.n, self.dev = num_envs, self.env.device
-        assert feedback in ("full", "binary")
+        assert feedback in FEEDBACK_TD
         self.hide_ball, self.feedback = hide_ball, feedback
         self.env.hide_ball = hide_ball  # before the first reset below, so obs_dim matches
-        self.TD = TD if feedback == "full" else TD_BINARY
+        self.TD = FEEDBACK_TD[feedback]
         self.cs_dim = 6 if hide_ball else 0  # live ball state, given to the critic only
         self.act_dim = self.env.single_action_space.shape[0]
         self.act_low = torch.as_tensor(self.env.single_action_space.low, device=self.dev)
@@ -161,9 +166,16 @@ class MultiAttemptDynEnv:
         flags = torch.stack([info["off_table"].float(), timeout.float()], 1)
         if self.feedback == "full":
             tok = torch.cat([fb, flags], 1)
+        elif self.feedback == "success":  # semantic: success bit + the strike, no direction
+            bf = e.binary_feedback()
+            tok = torch.cat([success.float()[:, None], bf[:, 2:], flags], 1)
+        elif self.feedback == "physics":  # how the ball slowed + the strike; no success / direction / off / timeout
+            tok = e.physics_feedback()
         else:
             bf = e.binary_feedback()
             tok = torch.cat([bf[:, :2], success.float()[:, None], bf[:, 2:], flags], 1)
+            if self.feedback == "binary_physics":
+                tok = torch.cat([tok, e.physics_feedback()[:, :2]], 1)
         k_before = self.k.clone()
         fi = nxt.nonzero().squeeze(1)
         slot = self.k.clamp(max=self.K - 1)

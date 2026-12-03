@@ -24,6 +24,9 @@ binary_feedback(): end-of-attempt feedback with no metric information about wher
 [long (1 = stopped past the goal along the initial-ball -> goal line), left (1 = stopped left of that line),
  release speed, release angle relative to that line] (the last two describe the strike itself, not the dynamics).
 
+physics_feedback(): [ball speed 0.25 s and 0.5 s after the release, release speed, release angle]: the damping acting
+ on the roll, with no information about where the ball stopped or whether the attempt succeeded (RMA-style).
+
 Reset options (used by examples/baselines/icl/dyn_env.py to restore an episode's start exactly between attempts):
   env_idx, start (b, START_DIM) = [ball xy, goal xy, robot qpos noise (9)], start_mask (b,) bool, u (b,) float.
 After a reset, self.start_params[env_idx] holds the start that was used and self.u[env_idx] the dynamics.
@@ -41,6 +44,7 @@ from mani_skill.utils.structs.pose import Pose
 DECEL_MID, DECEL_RATIO = 0.5, 2.0  # decel in [0.25, 1.0] m/s^2 for u in [-1, 1]
 V_STOP = 0.03  # ball counts as at rest below this planar speed (m/s)
 CLEAR = 0.07  # released: ball moving and its surface this far from the tcp (fingers touch it at 0.03-0.05)
+GLIMPSE_STEPS = (5, 10)  # physics_feedback: ball speed this many control steps (0.05 s each) after the release
 RETOUCH = 0.05  # after the release, tcp this close to the ball surface again = a second touch (attempt fails)
 CURVE = 0.4  # default heading turn rate (rad/s) at |u2| = 1 (self.curve; ppo_dyn --curve); a 1 m roll drifts sideways ~0.19 m (decel 1) to ~0.38 m (decel 0.25)
 R_FINAL, R_EASY = 0.12, 0.25
@@ -93,6 +97,8 @@ class RollBallDynEnv(RollBallEnv):
             self.v_release = torch.zeros(n, device=dev)
             self.a_release = torch.zeros(n, device=dev)
             self.ball_frozen = torch.zeros(n, 6, device=dev)  # ball pos, vel at the release (hide_ball obs)
+            self.rel_step = torch.zeros(n, dtype=torch.long, device=dev)  # elapsed_steps at the release
+            self.glimpse = torch.zeros(n, len(GLIMPSE_STEPS), device=dev)  # ball speed GLIMPSE_STEPS after the release
             self.reached_status = self.reached_status.to(dev)
 
     def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
@@ -139,6 +145,7 @@ class RollBallDynEnv(RollBallEnv):
         self._released[env_idx] = False
         self.v_release[env_idx] = 0.0
         self.a_release[env_idx] = 0.0
+        self.glimpse[env_idx] = 0.0
 
     # ------------------------------------------------------------------ hidden dynamics
     def decel(self):
@@ -198,6 +205,11 @@ class RollBallDynEnv(RollBallEnv):
         if hasattr(self, "_released"):
             newly = self._update_release(speed, gap)
             released = self._released
+            es = self.elapsed_steps.to(self.rel_step.device).long()
+            self.rel_step = torch.where(newly, es, self.rel_step)
+            for i, g in enumerate(GLIMPSE_STEPS):  # idempotent if evaluate() runs twice in one step
+                m = released & (es - self.rel_step == g)
+                self.glimpse[:, i] = torch.where(m, speed, self.glimpse[:, i])
         else:
             newly = released = torch.zeros_like(speed, dtype=torch.bool)
         at_rest = released & (speed < V_STOP)
@@ -218,6 +230,11 @@ class RollBallDynEnv(RollBallEnv):
         long_ = ((d * e).sum(1) > 0).float()
         left = ((e[:, 0] * d[:, 1] - e[:, 1] * d[:, 0]) > 0).float()
         return torch.stack([long_, left, self.v_release, self.a_release], 1)
+
+    def physics_feedback(self):
+        """[ball speed GLIMPSE_STEPS after the release (2), release speed, release angle]: how the ball slowed down and
+        the strike; nothing about where it stopped or whether it succeeded (0 for a glimpse the ball never reached)."""
+        return torch.cat([self.glimpse, self.v_release[:, None], self.a_release[:, None]], 1)
 
     def ball_state(self):
         """Live ball position and velocity (critic / training signal; a --hide_ball policy sees it only until the release)."""
