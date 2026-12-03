@@ -57,6 +57,7 @@ class ClutterAgent(nn.Module):
         super().__init__()
         assert agent in ("markov", "icl")
         self.agent, self.N, self.K, self.oracle_cue = agent, N, K, oracle_cue
+        self.probe_aux = False  # True: the probe's CE also trains the shared features (aux loss)
         self.enc = RGBCueEncoder()
         self.hist = TFEnc(td, K) if agent == "icl" else None
         self.feat_dim = (N if oracle_cue else self.enc.out) + (self.hist.out + 1 if self.hist is not None else 0)
@@ -74,7 +75,7 @@ class ClutterAgent(nn.Module):
     def mean(self, obs, tfrac, cue, tok, k, tgt=None):
         """Returns (action mean, probe logits on detached features)."""
         f = self.feat(cue, tok, k, tgt)
-        return self.motor(torch.cat([obs, tfrac[:, None], f], -1)), self.probe(f.detach())
+        return self.motor(torch.cat([obs, tfrac[:, None], f], -1)), self.probe(f if self.probe_aux else f.detach())
 
     def value(self, obs, priv, tfrac, kfrac, tok):
         return self.critic(torch.cat([obs, priv, tfrac[:, None], kfrac[:, None], tok.flatten(1)], -1)).squeeze(-1)
@@ -122,6 +123,8 @@ def parse():
                    help="from-scratch runs: motor's CNN(cue) input columns start at zero (no per-image input noise at init)")
     p.add_argument("--enc_mode", choices=["joint", "group", "frozen"], default="joint",
                    help="CNN: joint = in the actor optimizer group; group = own group (own grad clip); frozen = diagnostic")
+    p.add_argument("--probe_aux", type=float, default=0.0, help=">0: target CE on NON-detached features with this weight (aux loss)")
+    p.add_argument("--blind_cue", action="store_true", help="diagnostic: cue image zeroed (policy cue-blind)")
     p.add_argument("--oracle_cue", action="store_true", help="diagnostic: one-hot true target instead of CNN(cue)")
     a = p.parse_args()
     icl = a.agent == "icl"
@@ -201,6 +204,7 @@ def main():
     dev = E.dev
     data = obj_cue.load_cues(dev)
     agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, oracle_cue=args.oracle_cue).to(dev)
+    agent.probe_aux = args.probe_aux > 0
     print(f"params {sum(p.numel() for p in agent.parameters()) / 1e6:.2f}M; obs {E.obs_dim} act {E.act_dim} TD {E.TD}")
     if args.cue_zero_init and not args.init_from and not args.oracle_cue:
         with torch.no_grad():
@@ -283,7 +287,7 @@ def main():
         agent.eval()
         with torch.no_grad():
             for s in range(T):
-                b_obs[s], b_priv[s], b_cue[s] = E.obs, E.priv(), E.cue.half()
+                b_obs[s], b_priv[s], b_cue[s] = E.obs, E.priv(), (E.cue * (0.0 if args.blind_cue else 1.0)).half()
                 b_tok[s], b_k[s], b_t[s], b_tgt[s] = E.tok, E.k, E.t_frac(), E.target
                 mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k, E.target)
                 d = agent.dist(mean)
@@ -351,7 +355,7 @@ def main():
                     probe_ce = F.cross_entropy(pl, f_tgt[j])  # detached features: trains the probe only
                     with torch.no_grad():
                         probe_acc = (pl.argmax(-1) == f_tgt[j]).float().mean()
-                    loss = loss + pg + probe_ce
+                    loss = loss + pg + (args.probe_aux if args.probe_aux > 0 else 1.0) * probe_ce
                 v = agent.value(f_obs[j], f_priv[j], f_t[j], f_k[j].float() / args.K, f_tok[j])
                 v_loss = 0.5 * ((v - f_ret[j]) ** 2).mean()
                 loss = loss + args.vf_coef * v_loss
