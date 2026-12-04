@@ -18,8 +18,9 @@ Reward (as ppo_dyn): Phi every step (potential towards the true target), success
 ends without success on its last attempt pays Phi_end/(1-gamma).
 Recipe: markov from scratch (60M, lr 3e-4) -> icl --init_from markov/final.pt (same seed; matching tensors copied, the
 motor's new [TFEnc, k/K] input columns start at zero -> same behaviour at init; 100M, lr 1e-4, --critic_warmup_iters 5).
---attempt_noise (AttemptNoise): per-attempt cue noise with a reveal curriculum (noisy attempts, then a clean one), annealed
-to one noise level per meta-episode (--reveal_anneal).
+--attempt_noise (AttemptNoise): per-attempt cue noise with a curriculum (default --reveal_order clean_first: clean attempts,
+then noisy ones, so later attempts must use the remembered outcome), annealed to one noise level per meta-episode
+(--reveal_anneal).
 Eval: deterministic mean action, forced K, perf@k / pass@k / retain / recover on train / val / test / test_shift / test_bg x noise.
 Outputs: logs/runs/<name>/ (config.json, metrics.jsonl, tb/, checkpoints/{last,final}.pt, results.json); resumes from last.pt.
 """
@@ -60,12 +61,15 @@ class AttemptNoise:
     Per meta-episode: clean cue x0, one noise image eps ~ U(0,1), and alpha_k for k = 0..K-1;
     cue at attempt k = (1 - alpha_k) x0 + alpha_k eps.
     alpha_k = (1 - lam) * base + lam * s_k, with base ~ U(0, alpha_max) shared by all attempts, and a "reveal" schedule
-    s_k = U(hi, 1) (one draw) for k < r and 0 for k >= r, with the reveal attempt r ~ U{1..K-1}.
-    lam = 1 early in training (noisy attempts first, then a clean one: fail, then succeed) and anneals to 0 (same noise on
-    every attempt: the policy has to search)."""
+    a switch attempt r ~ U{1..K-1} and one draw h ~ U(hi, 1):
+      order "clean_first" (default): s_k = 0 for k < r, h for k >= r (clean, then noisy: the later attempts can only succeed
+        by using the remembered outcome of the earlier ones -> forces use of the recurrent/history state);
+      order "noisy_first": s_k = h for k < r, 0 for k >= r (noisy then clean: fail, then succeed).
+    lam = 1 early in training and anneals to 0 (same noise on every attempt: the policy has to search)."""
 
-    def __init__(self, n, K, shape, dev, hi=0.85):
-        self.K, self.hi, self.dev = K, hi, dev
+    def __init__(self, n, K, shape, dev, hi=0.85, order="clean_first"):
+        assert order in ("clean_first", "noisy_first")
+        self.K, self.hi, self.dev, self.order = K, hi, dev, order
         self.x0 = torch.zeros(n, *shape, device=dev)
         self.eps = torch.zeros(n, *shape, device=dev)
         self.alpha = torch.zeros(n, K, device=dev)
@@ -77,7 +81,10 @@ class AttemptNoise:
         base = alpha_max * torch.rand(m, 1, device=self.dev)
         r = torch.randint(1, self.K, (m, 1), device=self.dev)
         hi = self.hi + (1 - self.hi) * torch.rand(m, 1, device=self.dev)
-        s = torch.where(torch.arange(self.K, device=self.dev)[None] < r, hi, torch.zeros_like(hi))
+        before = torch.arange(self.K, device=self.dev)[None] < r
+        if self.order == "clean_first":
+            before = ~before
+        s = torch.where(before, hi, torch.zeros_like(hi))
         self.alpha[idx] = (1 - lam) * base + lam * s
 
     def cue(self, k):
@@ -175,7 +182,9 @@ def parse():
                    help="per-attempt cue noise within a meta-episode with a reveal curriculum (AttemptNoise)")
     p.add_argument("--reveal_anneal", type=float, nargs=2, default=[0.0, 0.5],
                    help="--attempt_noise: lam = 1 until this fraction of training, then linearly to 0 at the second")
-    p.add_argument("--reveal_hi", type=float, default=0.85, help="--attempt_noise: pre-reveal alpha ~ U(hi, 1)")
+    p.add_argument("--reveal_hi", type=float, default=0.85, help="--attempt_noise: noisy-attempt alpha ~ U(hi, 1)")
+    p.add_argument("--reveal_order", choices=("clean_first", "noisy_first"), default="clean_first",
+                   help="--attempt_noise curriculum: clean attempts then noisy (default), or noisy then clean")
     p.add_argument("--final_only", action="store_true",
                    help="skip training; evaluate final.pt (or last.pt) of this run, or the --init_from checkpoint if given")
     p.add_argument("--final_cues", default=None,
@@ -348,7 +357,7 @@ def main():
     def amax(step):
         return ramp(step, [f * args.total_timesteps for f in args.noise_ramp]) if args.train_noise else 0.0
 
-    AN = AttemptNoise(n, args.K, CUE_SHAPE, dev, args.reveal_hi) if args.attempt_noise else None
+    AN = AttemptNoise(n, args.K, CUE_SHAPE, dev, args.reveal_hi, args.reveal_order) if args.attempt_noise else None
 
     def lam(step):
         return 1.0 - ramp(step, [f * args.total_timesteps for f in args.reveal_anneal])
