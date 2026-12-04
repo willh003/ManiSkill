@@ -18,10 +18,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 ROOT = Path(__file__).resolve().parents[3]
 # arm, label, colour (blue = method, pink = oracle-like sanity check, grey = baseline, others in palette order)
 ARMS = [("resnet18", "image, ResNet-18 (ImageNet, fine-tuned)", "#124690"),
-        ("index", "true target index (sanity check)", "#E97BA4"),
-        ("indeximage", "index + image (small CNN)", "#B84A0A"),
-        ("vae", "frozen VAE code of image", "#0E7A51"),
-        ("image", "image, small CNN from scratch", "#8C8C8C")]
+        ("index", "true target index (sanity check)", "#E97BA4")]
 
 
 def load(arm, key, seeds=(0, 1)):
@@ -61,9 +58,9 @@ def main():
             ax.spines[sp].set_visible(False)
     axes[0].set_ylabel("success (mean of 2 seeds)")
     h, l = axes[0].get_legend_handles_labels()
-    fig.legend(h, l, loc="lower center", ncol=5, fontsize=8.5, frameon=False)
-    fig.suptitle("Clutter pick, Markov PPO, clean cues: which goal input does it learn from? "
-                 "(ResNet-18 continued 30M -> 100M; others stopped at 30M)", fontsize=10)
+    fig.legend(h, l, loc="lower center", ncol=2, fontsize=8.5, frameon=False)
+    fig.suptitle("Clutter pick, Markov PPO, clean cues: goal given as an image (ResNet-18) vs as the true index "
+                 "(index run stopped at 30M)", fontsize=10)
     fig.tight_layout(rect=(0, 0.07, 1, 1))
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(a.out, dpi=120)
