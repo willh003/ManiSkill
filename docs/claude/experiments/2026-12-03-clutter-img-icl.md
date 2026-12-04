@@ -108,6 +108,11 @@ Runs `icl-clutter-img-{markov,icl-gru}-s*` and `icl-clutter-img-oracle`, at comm
   - Tillicum jobs 566980→566981 (s0) and 566982→566983 (s1); each second job is afterany, resuming from last.pt.
   - Periodic eval on val and test_bg.
 - **Smoke test (local, tiny):** the warm start reproduces the Markov policy. At λ≈1 the train rollouts show perf1 .08 → perfK 1.0, as designed.
+- **Cancelled at ~14M (2026-12-04), wrong curriculum direction.** The user wants the converse: clean attempts first, then noisy ones, so later attempts can only succeed by using the remembered outcome (forces use of the history state). State at cancel: λ ≈ .91, train perf1 ≈ .18, perfK ≈ .85–.90.
+
+## ICL with clean-first curriculum (`--reveal_order clean_first`, now the default; commit 6372b6b)
+- s_k = 0 for k < r and U(.85,1) for k ≥ r (r ~ U{1..K−1}); otherwise as above (λ = 1 → 0 over 10–60%, K=4, init_from the Markov resnet18, 100M).
+- **Runs:** `clutter-img-icl-cleanfirst-resnet18-s{0,1}`, Tillicum jobs 567400→567401 (s0) and 567402→567403 (s1), periodic eval on val and test_bg.
 
 ## Results
-(pending: attempt-noise ICL)
+(pending: clean-first ICL)
