@@ -48,5 +48,48 @@ Runs `icl-clutter-img-{markov,icl-gru}-s*` and `icl-clutter-img-oracle`, at comm
 - Tillicum jobs 560310–560312 (`clutter-img-aux-chain-s{0,1,2}`): `clutter-img-aux-markov-s{s}` (60M) → `clutter-img-aux-icl-s{s}` (100M, init_from).
 - A local 12M check runs alongside: `diag-clutter-aux1-noise12m`.
 
+## Sanity ladder: what goal input does Markov PPO learn from? (Tillicum, 30M, clean cues, no aux; commits 6a00593, 1c16070)
+`--agent markov --no-train_noise --cue_input X`, runs `clutter-img-sanity-{X}-s{0,1}`. Final deterministic perf@1, clean, mean of 2 seeds:
+
+| cue_input | train | test | test_shift |
+|---|---|---|---|
+| index (one-hot true target) | .86 | .86 | .86 |
+| index+image (small CNN) | .30 | .31 | .31 |
+| resnet18 (ImageNet, fine-tuned, backbone lr ×0.1) | .20 | .19 | .15 |
+| vae (frozen, `train_cue_vae.py`, z 32) | .12 | .11 | .03 |
+| image (small CNN from scratch) | 0 | 0 | 0 |
+
+- Pipeline is fine (index works); image features slow motor learning, even with the index present.
+- resnet50 (fine-tuned) was too slow (760 sps on MIG, ~1.6k local); cancelled at ~6.7M by the user.
+- **resnet18 continued to 100M** (resumed from last.pt; 30M results kept as `results_30M.json`, `final_30M.pt`). Train-time perf1 at 100M: s0 .69, s1 .81. s1 final: train .857, test .843, test_shift .719. (s0 final eval was re-run by a follow-up job after a timeout.)
+
+## Harder cue test splits for the resnet18-s1 policy (`make_cue_shifts.py`, commit 1fb5810)
+- `data/objimg/objimg64_shift.npz`: 18 single-factor splits × 2000 images (400/object) + `test`; contact sheet `objimg64_shift_sheet.png`. Factors are described in the script docstring.
+- Eval: `ppo_clutter.py --final_only --init_from <final.pt> --final_cues objimg64_shift.npz` (Tillicum job 566722; run `clutter-img-shift-eval-resnet18-s1`). Deterministic, clean, K=5 forced. Chance ≈ .83/5 ≈ .17.
+
+| split | perf@1 | probe acc |
+|---|---|---|
+| test (reference) | .83 | 1.00 |
+| view_top | .84 | 1.00 |
+| bright | .82 | .99 |
+| roll90 / blur / lowres | .80 / .80 / .80 | .98 |
+| near | .76 | .94 |
+| roll180 | .75 | .95 |
+| view_low | .74 | .91 |
+| tint | .69 | .85 |
+| distractor | .60 | .80 |
+| dark | .57 | .85 |
+| far | .39 | .56 |
+| bg_stripes | .32 | .46 |
+| bg_noise | .30 | .53 |
+| occlude | .26 | .44 |
+| hue | .24 | .38 |
+| gray | .22 | .48 |
+| combo (top + far + new surface + dark) | .09 | .26 |
+
+- Robust to viewpoint, in-plane rotation, blur, low resolution and overexposure.
+- Big drops: colour removed or changed (gray, hue → chance), background replaced, occlusion, small object (far). The policy relies largely on colour and on the plain-surface context.
+- perf@k is flat over k for every split: the Markov policy cannot use failure feedback, so the hard splits are where an ICL policy could gain by searching.
+
 ## Results
-(pending)
+(pending: aux chain)
