@@ -139,7 +139,11 @@ def parse():
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--name", default=None)
-    p.add_argument("--final_only", action="store_true")
+    p.add_argument("--final_only", action="store_true",
+                   help="skip training; evaluate final.pt (or last.pt) of this run, or the --init_from checkpoint if given")
+    p.add_argument("--final_cues", default=None,
+                   help="final eval on every split of this npz in data/objimg (e.g. objimg64_shift.npz, make_cue_shifts.py) "
+                        "instead of train/val/test/test_shift; clean cues only")
     p.add_argument("--cue_zero_init", action=argparse.BooleanOptionalAction, default=False,
                    help="from-scratch runs: motor's CNN(cue) input columns start at zero (no per-image input noise at init)")
     p.add_argument("--enc_mode", choices=["joint", "group", "frozen"], default="joint",
@@ -200,11 +204,12 @@ def rollout_eval(agent, E, cue, target):
 
 
 @torch.no_grad()
-def evaluate(agent, E, data, n, full, splits, full_splits=()):
+def evaluate(agent, E, data, n, full, splits, full_splits=(), clean_only=False):
     agent.eval()
     cont, E.continue_on_success = E.continue_on_success, bool(E.sb)
     res = {}
-    sets = [x for sp in splits for x in eval_sets(data, n, full=full and sp in full_splits, splits=(sp,))]
+    sets = [x for sp in splits for x in eval_sets(data, n, full=full and sp in full_splits, splits=(sp,))
+            if not (clean_only and not x[0].endswith("/clean"))]
     for key, x, y in sets:
         parts = [rollout_eval(agent, E, x[i:i + E.n], y[i:i + E.n]) for i in range(0, len(y), E.n)]
         r = {k: torch.cat([p[k] for p in parts]) for k in parts[0]}
@@ -281,8 +286,9 @@ def main():
         it0, gstep = ck["iter"], ck["gstep"]
         print(f"resumed from {ck_last} at iter {it0}")
     if args.final_only:
-        ck = torch.load(run.ckpt("final.pt") if os.path.exists(run.ckpt("final.pt")) else ck_last, map_location=dev)
-        agent.load_state_dict(ck["agent"])
+        if not args.init_from:
+            ck = torch.load(run.ckpt("final.pt") if os.path.exists(run.ckpt("final.pt")) else ck_last, map_location=dev)
+            agent.load_state_dict(ck["agent"])
         it0 = n_iters
 
     def save(name, it):
@@ -442,11 +448,20 @@ def main():
     if it0 < n_iters:
         save("last.pt", n_iters)
         save("final.pt", n_iters)
-    splits = ("train", "val", "test", "test_shift")
-    res = evaluate(agent, E, data, args.final_eval_n, True, splits, full_splits=("train", "test", "test_shift"))
+    if args.final_cues:
+        d = np.load(obj_cue.DATA / args.final_cues)
+        splits = tuple(k[2:] for k in d.files if k.startswith("x_"))
+        data = {s: (torch.from_numpy(d[f"x_{s}"]).to(dev), torch.from_numpy(d[f"y_{s}"]).long().to(dev)) for s in splits}
+        res = evaluate(agent, E, data, args.final_eval_n, False, splits, clean_only=True)
+        conds = ("clean",)
+    else:
+        splits = ("train", "val", "test", "test_shift")
+        res = evaluate(agent, E, data, args.final_eval_n, True, splits, full_splits=("train", "test", "test_shift"))
+        conds = ("clean", "noisy")
     run.save_json("results.json", dict(name=args.name, task="clutter", cue="objimg", agent=args.agent, K=args.K,
-                                        T_att=args.T_att, seed=args.seed, steps=gstep, deterministic=True, results=res))
-    for key in [f"{sp}/{c}" for sp in splits[::-1] for c in ("clean", "noisy")]:
+                                        T_att=args.T_att, seed=args.seed, steps=gstep, deterministic=True,
+                                        init_from=args.init_from, final_cues=args.final_cues, results=res))
+    for key in [f"{sp}/{c}" for sp in splits[::-1] for c in conds]:
         r = res[key]
         print(f"[final] {key}: perf@k {[round(x, 3) for x in r['perf_at_k']]} pass@k "
               f"{[round(x, 3) for x in r['success_within']]} rep {r['repeat_rate']:.2f} to {r['timeout_rate']:.2f} "
