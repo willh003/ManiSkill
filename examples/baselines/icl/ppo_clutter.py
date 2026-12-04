@@ -18,7 +18,9 @@ Reward (as ppo_dyn): Phi every step (potential towards the true target), success
 ends without success on its last attempt pays Phi_end/(1-gamma).
 Recipe: markov from scratch (60M, lr 3e-4) -> icl --init_from markov/final.pt (same seed; matching tensors copied, the
 motor's new [TFEnc, k/K] input columns start at zero -> same behaviour at init; 100M, lr 1e-4, --critic_warmup_iters 5).
-Eval: deterministic mean action, forced K, perf@k / pass@k / retain / recover on train / val / test / test_shift x noise.
+--attempt_noise (AttemptNoise): per-attempt cue noise with a reveal curriculum (noisy attempts, then a clean one), annealed
+to one noise level per meta-episode (--reveal_anneal).
+Eval: deterministic mean action, forced K, perf@k / pass@k / retain / recover on train / val / test / test_shift / test_bg x noise.
 Outputs: logs/runs/<name>/ (config.json, metrics.jsonl, tb/, checkpoints/{last,final}.pt, results.json); resumes from last.pt.
 """
 import argparse
@@ -51,6 +53,36 @@ CUE_INPUTS = ("image", "index", "index+image", "vae", "resnet50", "resnet18")
 def ramp(step, r):
     s0, s1 = r
     return float(min(1.0, max(0.0, (step - s0) / max(1, s1 - s0))))
+
+
+class AttemptNoise:
+    """--attempt_noise: the cue noise level can differ between the attempts of one meta-episode.
+    Per meta-episode: clean cue x0, one noise image eps ~ U(0,1), and alpha_k for k = 0..K-1;
+    cue at attempt k = (1 - alpha_k) x0 + alpha_k eps.
+    alpha_k = (1 - lam) * base + lam * s_k, with base ~ U(0, alpha_max) shared by all attempts, and a "reveal" schedule
+    s_k = U(hi, 1) (one draw) for k < r and 0 for k >= r, with the reveal attempt r ~ U{1..K-1}.
+    lam = 1 early in training (noisy attempts first, then a clean one: fail, then succeed) and anneals to 0 (same noise on
+    every attempt: the policy has to search)."""
+
+    def __init__(self, n, K, shape, dev, hi=0.85):
+        self.K, self.hi, self.dev = K, hi, dev
+        self.x0 = torch.zeros(n, *shape, device=dev)
+        self.eps = torch.zeros(n, *shape, device=dev)
+        self.alpha = torch.zeros(n, K, device=dev)
+
+    def new(self, idx, x0, alpha_max, lam):
+        m = len(idx)
+        self.x0[idx] = x0
+        self.eps[idx] = torch.rand_like(x0)
+        base = alpha_max * torch.rand(m, 1, device=self.dev)
+        r = torch.randint(1, self.K, (m, 1), device=self.dev)
+        hi = self.hi + (1 - self.hi) * torch.rand(m, 1, device=self.dev)
+        s = torch.where(torch.arange(self.K, device=self.dev)[None] < r, hi, torch.zeros_like(hi))
+        self.alpha[idx] = (1 - lam) * base + lam * s
+
+    def cue(self, k):
+        a = self.alpha.gather(1, k.clamp(max=self.K - 1)[:, None]).view(-1, 1, 1, 1)
+        return (1 - a) * self.x0 + a * self.eps
 
 
 class ClutterAgent(nn.Module):
@@ -139,6 +171,11 @@ def parse():
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--name", default=None)
+    p.add_argument("--attempt_noise", action="store_true",
+                   help="per-attempt cue noise within a meta-episode with a reveal curriculum (AttemptNoise)")
+    p.add_argument("--reveal_anneal", type=float, nargs=2, default=[0.0, 0.5],
+                   help="--attempt_noise: lam = 1 until this fraction of training, then linearly to 0 at the second")
+    p.add_argument("--reveal_hi", type=float, default=0.85, help="--attempt_noise: pre-reveal alpha ~ U(hi, 1)")
     p.add_argument("--final_only", action="store_true",
                    help="skip training; evaluate final.pt (or last.pt) of this run, or the --init_from checkpoint if given")
     p.add_argument("--final_cues", default=None,
@@ -234,6 +271,10 @@ def main():
     E.continue_on_success = not args.stop_on_success
     dev = E.dev
     data = obj_cue.load_cues(dev)
+    if (obj_cue.DATA / "objimg64_shift.npz").exists():  # test_bg: test-like renders with the background swapped (make_cue_shifts.py)
+        d = np.load(obj_cue.DATA / "objimg64_shift.npz")
+        data["test_bg"] = (torch.from_numpy(np.concatenate([d["x_bg_noise"], d["x_bg_stripes"]])).to(dev),
+                           torch.from_numpy(np.concatenate([d["y_bg_noise"], d["y_bg_stripes"]])).long().to(dev))
     agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, cue_input=args.cue_input, resnet_res=args.resnet_res).to(dev)
     agent.probe_aux = args.probe_aux > 0
     print(f"params {sum(p.numel() for p in agent.parameters()) / 1e6:.2f}M; obs {E.obs_dim} act {E.act_dim} TD {E.TD}")
@@ -256,6 +297,9 @@ def main():
                 w = torch.zeros_like(own[k])  # new input columns (TFEnc, k/K) are the LAST columns
                 w[:, : v.shape[1]] = v
                 own[k] = w
+                part.append(k)
+            elif k == "critic.0.weight" and v.shape[0] == own[k].shape[0] and v.shape[1] > own[k].shape[1]:
+                own[k] = v[:, : own[k].shape[1]].clone()  # smaller K: drop the last attempts' token columns
                 part.append(k)
         agent.load_state_dict(own)
         print(f"init_from: copied {len(cp)}, partial {part}, skipped {[k for k in sd['agent'] if k not in cp + part]}")
@@ -304,9 +348,16 @@ def main():
     def amax(step):
         return ramp(step, [f * args.total_timesteps for f in args.noise_ramp]) if args.train_noise else 0.0
 
+    AN = AttemptNoise(n, args.K, CUE_SHAPE, dev, args.reveal_hi) if args.attempt_noise else None
+
+    def lam(step):
+        return 1.0 - ramp(step, [f * args.total_timesteps for f in args.reveal_anneal])
+
     def restart_training():
-        x, y = E.sample_cues(data["train"], n, amax(gstep))
+        x, y = E.sample_cues(data["train"], n, 0.0 if AN else amax(gstep))
         E.begin(torch.arange(n, device=dev), x, y)
+        if AN:
+            AN.new(torch.arange(n, device=dev), x, amax(gstep), lam(gstep))
 
     t_start, t_ck = time.time(), time.time()
     zero_stats = lambda: dict(ep=0, succ=0.0, att=0.0, rep=0.0, fails=0.0, to=0.0, phi=0.0, nphi=0,  # noqa: E731
@@ -321,6 +372,8 @@ def main():
         agent.eval()
         with torch.no_grad():
             for s in range(T):
+                if AN:
+                    E.cue = AN.cue(E.k)
                 b_obs[s], b_priv[s], b_cue[s] = E.obs, E.priv(), (E.cue * (0.0 if args.blind_cue else 1.0)).half()
                 b_tok[s], b_k[s], b_t[s], b_tgt[s] = E.tok, E.k, E.t_frac(), E.target
                 mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k, E.target)
@@ -329,7 +382,10 @@ def main():
                 b_a[s], b_logp[s] = a, d.log_prob(a).sum(1)
                 b_v[s] = agent.value(E.obs, b_priv[s], E.t_frac(), E.k_frac(), E.tok)
                 k_before = E.k.clone()
-                o = E.step(a, auto_reset_data=data["train"], alpha_max=am)
+                o = E.step(a, auto_reset_data=data["train"], alpha_max=0.0 if AN else am)
+                if AN and o["done"].any():  # new meta-episodes got clean cues: draw their noise image + attempt schedule
+                    di = o["done"].nonzero().squeeze(1)
+                    AN.new(di, E.cue[di], am, lam(gstep))
                 fail_end = o["done"] & ~o["success"]
                 b_r[s] = (o["success"].float() + args.shaping * o["phi_end"] * fail_end.float()) / (1 - args.gamma) \
                     + args.shaping * E.phi * (~o["done"]).float()
@@ -406,7 +462,7 @@ def main():
         it1 = it + 1
         if it1 % 10 == 0 or it1 == n_iters:
             el = time.time() - t_start
-            m = dict(sps=(it1 - it0) * B / el, alpha_max=am, **{f"grad_norm_g{i}": g for i, g in enumerate(gnorm)}, motor_grad_norm=motor_gn, v_loss=v_loss.item(), pg_loss=pg.item(),
+            m = dict(sps=(it1 - it0) * B / el, alpha_max=am, reveal_lam=lam(gstep) if AN else 0.0, **{f"grad_norm_g{i}": g for i, g in enumerate(gnorm)}, motor_grad_norm=motor_gn, v_loss=v_loss.item(), pg_loss=pg.item(),
                      approx_kl=approx_kl.item(), clipfrac=float(np.mean(clipfracs)) if clipfracs else 0.0,
                      probe_ce=float(probe_ce), probe_acc=float(probe_acc), logstd=agent.logstd.mean().item(),
                      gpu_peak_gb=torch.cuda.max_memory_allocated() / 2**30,
@@ -435,7 +491,7 @@ def main():
             msg = (f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} perf1 {m.get('train_perf1', float('nan')):.3f} "
                    f"perfK {m.get(f'train_perf{args.K}', float('nan')):.3f} passK {m.get(f'train_pass{args.K}', float('nan')):.3f} "
                    f"rep {m.get('train_repeat_rate', float('nan')):.2f} to {m.get('train_timeout_frac', float('nan')):.2f} "
-                   f"probe {m['probe_acc']:.2f} phi {m['phi_mean']:.3f} a_max {am:.2f} kl {m['approx_kl']:.3f} "
+                   f"probe {m['probe_acc']:.2f} phi {m['phi_mean']:.3f} a_max {am:.2f} lam {m['reveal_lam']:.2f} kl {m['approx_kl']:.3f} "
                    f"gn {'/'.join(f'{g:.2f}' for g in gnorm)} mgn {motor_gn:.2f} "
                    f"logstd {m['logstd']:.2f} gpu {m['gpu_peak_gb']:.1f}G")
             evs = " ".join(f"{'/'.join(k.split('/')[1:])}:{v:.3f}" for k, v in m.items()
@@ -455,8 +511,9 @@ def main():
         res = evaluate(agent, E, data, args.final_eval_n, False, splits, clean_only=True)
         conds = ("clean",)
     else:
-        splits = ("train", "val", "test", "test_shift")
-        res = evaluate(agent, E, data, args.final_eval_n, True, splits, full_splits=("train", "test", "test_shift"))
+        splits = ("train", "val", "test", "test_shift") + (("test_bg",) if "test_bg" in data else ())
+        full = ("test", "test_bg") if args.agent == "icl" else ("train", "test", "test_shift")
+        res = evaluate(agent, E, data, args.final_eval_n, True, splits, full_splits=full)
         conds = ("clean", "noisy")
     run.save_json("results.json", dict(name=args.name, task="clutter", cue="objimg", agent=args.agent, K=args.K,
                                         T_att=args.T_att, seed=args.seed, steps=gstep, deterministic=True,
