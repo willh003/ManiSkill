@@ -91,5 +91,23 @@ Runs `icl-clutter-img-{markov,icl-gru}-s*` and `icl-clutter-img-oracle`, at comm
 - Big drops: colour removed or changed (gray, hue → chance), background replaced, occlusion, small object (far). The policy relies largely on colour and on the plain-surface context.
 - perf@k is flat over k for every split: the Markov policy cannot use failure feedback, so the hard splits are where an ICL policy could gain by searching.
 
+- Gallery of every split with the policy's success: `plot_cue_shifts.py <results.json>` → `logs/runs/clutter-img-shift-eval-resnet18-s1/cue_shifts.png`.
+- **The user chose the background swap as the standard harder test:** `test_bg` = bg_noise + bg_stripes (4000 images). It is in every final eval from commit fe4bcdf on, whenever `objimg64_shift.npz` exists.
+
+## Aux-loss chain results (small CNN, `--probe_aux 1`, noise curriculum; Markov 60M → ICL 100M, K=5)
+- ICL final test perf@k: clean ≈ .80 flat, noisy ≈ .63 flat (s0, s1; s2 timed out in its final eval). It does **not** search: perf@k does not rise with k.
+
+## ICL with per-attempt noise reveal curriculum (`--attempt_noise`, commit fe4bcdf)
+- **Request (user, 2026-12-04):** recurrent/ICL PPO, meta-episodes of K=4 attempts, success/failure feedback after each attempt, warm start from the Markov policy.
+  - The token also has the lifted object (sparse feedback, as in fashion).
+  - Curriculum: early on, the first attempts are high-noise and a later attempt is clean (fail, then succeed). This anneals so that by the end one noise level is shared by every attempt.
+- **Implementation (`AttemptNoise`):** cue_k = (1−α_k)x0 + α_k·ε.
+  - α_k = (1−λ)·base + λ·s_k, with base ~ U(0,1), s_k ~ U(.85,1) for k < r and 0 for k ≥ r, and r ~ U{1..K−1}.
+  - λ = 1 until 10% of training, then linearly to 0 at 60% (`--reveal_anneal 0.1 0.6`).
+- **Runs:** `clutter-img-icl-attnoise-resnet18-s{0,1}`, init_from `clutter-img-sanity-resnet18-s{s}/final.pt`, 100M, lr 1e-4.
+  - Tillicum jobs 566980→566981 (s0) and 566982→566983 (s1); each second job is afterany, resuming from last.pt.
+  - Periodic eval on val and test_bg.
+- **Smoke test (local, tiny):** the warm start reproduces the Markov policy. At λ≈1 the train rollouts show perf1 .08 → perfK 1.0, as designed.
+
 ## Results
-(pending: aux chain)
+(pending: attempt-noise ICL)
