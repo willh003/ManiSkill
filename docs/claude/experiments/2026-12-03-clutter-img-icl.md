@@ -113,6 +113,18 @@ Runs `icl-clutter-img-{markov,icl-gru}-s*` and `icl-clutter-img-oracle`, at comm
 ## ICL with clean-first curriculum (`--reveal_order clean_first`, now the default; commit 6372b6b)
 - s_k = 0 for k < r and U(.85,1) for k ≥ r (r ~ U{1..K−1}); otherwise as above (λ = 1 → 0 over 10–60%, K=4, init_from the Markov resnet18, 100M).
 - **Runs:** `clutter-img-icl-cleanfirst-resnet18-s{0,1}`, Tillicum jobs 567400→567401 (s0) and 567402→567403 (s1), periodic eval on val and test_bg.
+- **Result (cancelled at 82M / 74M, user: "clearly isn't working"):** no history use. While λ≈1, train perf at the noisy last attempt stayed at chance (~.17) for 30M steps. At λ=0, perf@k is flat (eval val noisy s0 .64/.65/.66/.65, s1 .69/.70/.70/.69). The big gains (test_bg clean .25 → .65, val noisy .45 → .67 vs the warm start) come from noise-robust image features, not search; a noise-trained Markov run would be the right control.
+
+## ICL warm start by on-policy asymmetric distillation (ASTEROID; `distill_clutter.py`, commit c90a7d1)
+- **Student** π(a | obs, noisy cue, attempt history): ICL resnet18 agent, K=4, init_from the Markov resnet18 (history columns zero).
+- **Teacher** π(a | obs, true target): the frozen Markov `index` policy (`clutter-img-sanity-index-s{s}`; test perf ≈ .88 / .83).
+- Per meta-episode, one noise level α ~ U(0,1) is shared by all 4 attempts; feedback tokens as in ppo_clutter.
+- The student acts (sampled actions, so states and history are on-policy). At every step, MSE(student mean, teacher mean). The critic is also fitted to the student's GAE returns, and the probe is detached.
+- Logged: per-attempt imitation MSE (all cues and α > .7). If the history is used, it should fall on later attempts.
+- Then PPO fine-tune: `ppo_clutter.py --agent icl --K 4 --init_from <distill>/final.pt`, 100M, with shared noise (α_max = 1 from the start).
+- **Runs:**
+  - s0: `clutter-img-distill-resnet18-s0` (30M, job 569043) → `clutter-img-distill-ppo-resnet18-s0` (jobs 569044 → 569045).
+  - s1: jobs 569046 → 569047 → 569048.
 
 ## Results
-(pending: clean-first ICL)
+(pending: distill → PPO ICL)
