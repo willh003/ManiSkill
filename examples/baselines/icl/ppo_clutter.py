@@ -212,6 +212,33 @@ def parse():
     return a
 
 
+def load_init(agent, path, dev):
+    """Copy matching tensors from a checkpoint; the motor's / probe's new last input columns (TFEnc, k/K) start at zero,
+    a larger-K critic is truncated."""
+    sd = torch.load(path, map_location=dev)
+    sa = sd.get("args", {})
+    print(f"init_from {path}: source agent={sa.get('agent')}")
+    own = agent.state_dict()
+    cp, part = [], []
+    for k, v in sd["agent"].items():
+        if k not in own:
+            continue
+        if own[k].shape == v.shape:
+            own[k] = v.clone()
+            cp.append(k)
+        elif k in ("motor.0.weight", "probe.0.weight") and v.shape[0] == own[k].shape[0] and v.shape[1] < own[k].shape[1]:
+            w = torch.zeros_like(own[k])  # new input columns (TFEnc, k/K) are the LAST columns
+            w[:, : v.shape[1]] = v
+            own[k] = w
+            part.append(k)
+        elif k == "critic.0.weight" and v.shape[0] == own[k].shape[0] and v.shape[1] > own[k].shape[1]:
+            own[k] = v[:, : own[k].shape[1]].clone()  # smaller K: drop the last attempts' token columns
+            part.append(k)
+    agent.load_state_dict(own)
+    print(f"init_from: copied {len(cp)}, partial {part}, skipped {[k for k in sd['agent'] if k not in cp + part]}")
+    return sd
+
+
 # ---------------------------------------------------------------------- evaluation
 @torch.no_grad()
 def rollout_eval(agent, E, cue, target):
@@ -291,27 +318,7 @@ def main():
         with torch.no_grad():
             agent.motor[0].weight[:, E.obs_dim + 1: E.obs_dim + 1 + agent.enc.out] = 0.0
     if args.init_from:
-        sd = torch.load(args.init_from, map_location=dev)
-        sa = sd.get("args", {})
-        print(f"init_from {args.init_from}: source agent={sa.get('agent')}")
-        own = agent.state_dict()
-        cp, part = [], []
-        for k, v in sd["agent"].items():
-            if k not in own:
-                continue
-            if own[k].shape == v.shape:
-                own[k] = v.clone()
-                cp.append(k)
-            elif k in ("motor.0.weight", "probe.0.weight") and v.shape[0] == own[k].shape[0] and v.shape[1] < own[k].shape[1]:
-                w = torch.zeros_like(own[k])  # new input columns (TFEnc, k/K) are the LAST columns
-                w[:, : v.shape[1]] = v
-                own[k] = w
-                part.append(k)
-            elif k == "critic.0.weight" and v.shape[0] == own[k].shape[0] and v.shape[1] > own[k].shape[1]:
-                own[k] = v[:, : own[k].shape[1]].clone()  # smaller K: drop the last attempts' token columns
-                part.append(k)
-        agent.load_state_dict(own)
-        print(f"init_from: copied {len(cp)}, partial {part}, skipped {[k for k in sd['agent'] if k not in cp + part]}")
+        load_init(agent, args.init_from, dev)
     critic_p = list(agent.critic.parameters())
     probe_p = list(agent.probe.parameters())
     enc_p = list(agent.enc.parameters())
