@@ -163,6 +163,8 @@ def parse():
     p.add_argument("--max_grad_norm", type=float, default=0.5)
     p.add_argument("--target_kl", type=float, default=0.1)
     p.add_argument("--shaping", type=float, default=1.0)
+    p.add_argument("--fail_end_bonus", action=argparse.BooleanOptionalAction, default=True,
+                   help="an episode ending without success pays Phi_end/(1-gamma) (off: pays 0, like ppo_icl --reward dense)")
     p.add_argument("--critic_warmup_iters", type=int, default=None, help="default 0 markov, 5 icl")
     p.add_argument("--init_from", default=None, help="checkpoint of an earlier run (train images only)")
     p.add_argument("--train_noise", action=argparse.BooleanOptionalAction, default=True)
@@ -402,7 +404,7 @@ def main():
                 if AN and o["done"].any():  # new meta-episodes got clean cues: draw their noise image + attempt schedule
                     di = o["done"].nonzero().squeeze(1)
                     AN.new(di, E.cue[di], am, lam(gstep))
-                fail_end = o["done"] & ~o["success"]
+                fail_end = o["done"] & ~o["success"] & args.fail_end_bonus
                 b_r[s] = (o["success"].float() + args.shaping * o["phi_end"] * fail_end.float()) / (1 - args.gamma) \
                     + args.shaping * E.phi * (~o["done"]).float()
                 b_done[s] = o["done"].float()
