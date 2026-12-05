@@ -1,5 +1,5 @@
 # Shared settings for the local <-> klone workflow. Sourced by the other scripts.
-# CLUSTER=klone (default) | tillicum  (e.g. `CLUSTER=tillicum scripts/cluster/submit.sh <sbatch>`)
+# CLUSTER=klone (default) | tillicum | delta (docs/claude/info/delta.md)  (e.g. `CLUSTER=tillicum scripts/cluster/submit.sh <sbatch>`)
 CLUSTER=${CLUSTER:-klone}
 case $CLUSTER in
   klone)
@@ -8,6 +8,9 @@ case $CLUSTER in
   tillicum)
     REMOTE_HOST=${REMOTE_HOST:-tillicum}
     REMOTE_DIR=${REMOTE_DIR:-/gpfs/projects/weirdlab/will/ManiSkill} ;;
+  delta)
+    REMOTE_HOST=${REMOTE_HOST:-delta}
+    REMOTE_DIR=${REMOTE_DIR:-/work/nvme/bkeu/whuey/ManiSkill} ;;
   *) echo "unknown CLUSTER=$CLUSTER" >&2; exit 1 ;;
 esac
 LOCAL_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
