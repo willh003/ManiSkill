@@ -10,7 +10,7 @@ ssh delta 'squeue -u whuey'    # output: $ROOT/logs/slurm/<name>.log and <name>-
 - **Allocation:** `bkeu-delta-gpu`, 200 GPU-hours total, **shared with the UWLab project** (`accounts` shows the balance).
   - A40 = 0.5 GPU-hr per hour, so a 10 h job costs 5. Check the cost before submitting many jobs.
   - Queue waits can be long (Priority).
-- `cmd_delta.sbatch`: partition gpuA40x4, 1 GPU, 8 CPUs, 60G. Optional env `MS_VK_ICD` / `MS_RENDER_BACKEND`, in case the Vulkan ICD needs overriding as on Tillicum.
+- `cmd_delta.sbatch`: partition gpuA40x4, 1 GPU, 8 CPUs, 60G. The NVIDIA Vulkan driver works as is (no lavapipe needed). distill_clutter (resnet18, 1024 envs) runs at ~4.7k sps, about 2.5x a Tillicum MIG slice. The first job downloads the PhysX library to ~/.sapien (done). Optional env `MS_VK_ICD` / `MS_RENDER_BACKEND`, in case the Vulkan ICD needs overriding as on Tillicum.
 - Repo `/work/nvme/bkeu/whuey/ManiSkill`.
   - venv `/work/nvme/bkeu/whuey/venvs/maniskill` (uv in `~/.local/bin`, py3.11, torch 2.6.0+cu124, sapien 3.0.3, the same package versions as Tillicum, editable mani_skill).
   - YCB assets in `~/.maniskill/data`; `data/objimg` was copied by hand.
