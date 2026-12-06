@@ -28,14 +28,16 @@ from ppo_clutter import CUE_SHAPE, ClutterAgent, evaluate, LOG_ROOT, RunDir
 
 
 class Selector(nn.Module):
-    def __init__(self, N, td, K, cue_input="resnet18"):
+    def __init__(self, N, td, K, cue_input="resnet18", history=True):
         super().__init__()
-        self.K = K
+        self.K, self.history = K, history
         self.enc = obj_cue.ResNetCueEncoder(res=64, arch=cue_input) if cue_input.startswith("resnet") else RGBCueEncoder()
         self.hist = TFEnc(td, K)
         self.head = mlp(self.enc.out + self.hist.out + 1, N, n=2, out_std=0.01)
 
     def forward(self, cue, tok, k):
+        if not self.history:  # Markov control: no attempt tokens, no attempt index
+            tok, k = torch.zeros_like(tok), torch.zeros_like(k)
         return self.head(torch.cat([self.enc(cue), self.hist(tok, k), (k.float() / self.K)[:, None]], -1))
 
 
@@ -74,6 +76,8 @@ def parse():
     p.add_argument("--backbone_lr_scale", type=float, default=0.1)
     p.add_argument("--epochs", type=int, default=4)
     p.add_argument("--minibatch", type=int, default=256)
+    p.add_argument("--history", action=argparse.BooleanOptionalAction, default=True,
+                   help="--no-history: Markov selector control (history tokens and k zeroed)")
     p.add_argument("--alpha_max", type=float, default=1.0)
     p.add_argument("--greedy_rollouts", action="store_true", help="training rollouts pick argmax (default: sample from q)")
     p.add_argument("--cue_input", default="resnet18", choices=["resnet18", "image"])
@@ -114,7 +118,7 @@ def main():
     motor.load_state_dict(mk["agent"])
     motor.requires_grad_(False)
     motor.eval()
-    sel = Selector(N, E.TD, K, args.cue_input).to(dev)
+    sel = Selector(N, E.TD, K, args.cue_input, args.history).to(dev)
     agent = SelectAgent(sel, motor, E)
     print(f"motor {args.motor}; selector params {sum(q.numel() for q in sel.parameters()) / 1e6:.2f}M")
     bb = [q for nm, q in sel.named_parameters() if nm.startswith("enc.backbone.")]
