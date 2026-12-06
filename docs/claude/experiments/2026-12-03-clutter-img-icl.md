@@ -145,5 +145,16 @@ At each attempt start a selector (resnet18 cue encoder + TFEnc over attempt toke
   - Comparison with Markov RL (resnet18, 100M; K=4 eval-only runs `clutter-markov-r18-eval-k4-s{0,1}`): test_bg clean is flat at .26/.25/.26/.25.
     - Plot: `logs/runs/clutter-select-oldmotor-s0/perf_k_test_bg_clean.png` (`plot_perf_k.py`).
     - Oracle line = the old motor given the true index, ≈.855.
-- **New motor** (`clutter-select-newmotor-s{0,1}`, 574175/6): running.
+- **New motor** (`clutter-select-newmotor-s{0,1}`, 574175/6), seed means, perf@k:
+  - test_bg clean .70/.84/.91/.94
+  - test_bg noisy .72/.84/.91/.95
+  - val noisy .86/.93/.96/.97
+  - test noisy .85/.91/.94/.96
+  - clean val/test ≈.98 flat
+  - Oracle (new motor, true index) on test_bg: .98.
+  - Plot: `logs/runs/clutter-select-newmotor-s0/perf_k_test_bg_clean.png`.
+- **Controls** (pending):
+  - Markov RL resnet18 fine-tuned on noisy cues, α ~ U(0,1), 40M steps (`clutter-markov-r18-noisyft-s{0,1}`, 574885/574890).
+  - Selector with `--no-history` + new motor (`clutter-select-newmotor-nohist-s{0,1}`, 574979/80).
+  - Question: how much of the attempt-1 gap over Markov RL is noise robustness vs search?
 
