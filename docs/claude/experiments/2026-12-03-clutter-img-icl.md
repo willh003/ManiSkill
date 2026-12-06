@@ -142,5 +142,8 @@ At each attempt start a selector (resnet18 cue encoder + TFEnc over attempt toke
   - clean cues are flat at ~.85 = motor ceiling, since sel_acc is 1.0.
   - Selection accuracy at attempt k, test_bg clean: .67/.81/.88/.91.
   - **perf@k rises with k: the policy searches.**
+  - Comparison with Markov RL (resnet18, 100M; K=4 eval-only runs `clutter-markov-r18-eval-k4-s{0,1}`): test_bg clean is flat at .26/.25/.26/.25.
+    - Plot: `logs/runs/clutter-select-oldmotor-s0/perf_k_test_bg_clean.png` (`plot_perf_k.py`).
+    - Oracle line = the old motor given the true index, ≈.855.
 - **New motor** (`clutter-select-newmotor-s{0,1}`, 574175/6): running.
 
