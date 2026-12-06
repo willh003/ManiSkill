@@ -126,5 +126,21 @@ Runs `icl-clutter-img-{markov,icl-gru}-s*` and `icl-clutter-img-oracle`, at comm
   - s0: `clutter-img-distill-resnet18-s0` (30M, job 569043) → `clutter-img-distill-ppo-resnet18-s0` (jobs 569044 → 569045).
   - s1: jobs 569046 → 569047 → 569048.
 
-## Results
-(pending: distill → PPO ICL)
+- **Result:** the distill step does learn to use history (train high-noise MSE falls over attempts, e.g. s0 .065 → .032), but the PPO fine-tune goes back to flat perf@k (val noisy s0 .75/.74/.75/.75, s1 .73/.72/.72/.72; clean ~.90). Most failures are timeouts (no lift), so the motor is the bottleneck.
+
+## Index motor retrain (Markov, `--cue_input index`, K=1, γ .97, λ .9, 60M; commit e68097e)
+Copies the old ppo_icl privileged expert (.97). Runs `clutter-idx-k1-g97-{bonus,nobonus}-s{0,1}` (Tillicum 569788–91).
+Final val clean/noisy perf: bonus s0 .967/.980, s1 .982/.982; nobonus s0 .973/.971, s1 .978/.990 (the old index motor was ≈.88). The fail-end bonus makes no difference; the nobonus motors are used below.
+
+## Proof of concept: history-conditioned index selector + frozen index motor (`select_clutter.py`, commit 13d9938)
+At each attempt start a selector (resnet18 cue encoder + TFEnc over attempt tokens) samples an index c on-policy. The frozen index motor then executes c. Training is CE on the true index; there is no warm start. Eval is argmax. K=4, 20M steps, noise α ~ U(0,1).
+- **Old motor** (`clutter-select-oldmotor-s{0,1}`, 569800/1), seed means, perf@k:
+  - val noisy .76/.81/.83/.84
+  - test noisy .73/.78/.80/.82
+  - test_bg clean .57/.69/.75/.78
+  - test_bg noisy .62/.73/.78/.80
+  - clean cues are flat at ~.85 = motor ceiling, since sel_acc is 1.0.
+  - Selection accuracy at attempt k, test_bg clean: .67/.81/.88/.91.
+  - **perf@k rises with k: the policy searches.**
+- **New motor** (`clutter-select-newmotor-s{0,1}`, 574175/6): running.
+
