@@ -135,7 +135,7 @@ Changes vs v1:
   - p = .5, decaying linearly to 0 over the first 2/3 of 30M, so the last 10M are pure student.
 - The critic is fit only on student-executed steps (copied into PPO via init_from).
 - Logs `train_student_perf{k}` (attempts the student executed) besides `train_perf{k}`.
-- Runs: `clutter-img-distill-mix-r18-s{0,1}` (Tillicum 584908 / 584911), then PPO `clutter-img-distill-mix-ppo-r18-s{0,1}` (100M, shared noise; 584909→584910, 584912→584913).
+- Runs: `clutter-img-distill-mix-r18-s{0,1}` (Tillicum 584992 / 584995; first try crashed at 1M because /gpfs/projects was full, so these run dirs are symlinks into /gpfs/scrubbed/wph52/ManiSkill-runs), then PPO `clutter-img-distill-mix-ppo-r18-s{0,1}` (100M, shared noise; 584993→584994, 584996→584997).
 - Result: pending.
 
 ## Index motor retrain (Markov, `--cue_input index`, K=1, γ .97, λ .9, 60M; commit e68097e)
