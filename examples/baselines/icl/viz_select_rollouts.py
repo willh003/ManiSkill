@@ -6,7 +6,9 @@ Runs --n clean cues from the split (deterministic, K attempts forced), renders e
 each attempt. Rows: a few episodes (first-try successes, successes after search, failures); attempts after the first
 success are left out, unless --all_attempts.
 --first 1 1 2 2: instead pick (seeded, at random) episodes whose FIRST success is at attempt 1, 1, 2, 2 (1-based), e.g.
-with --all_attempts to show whether success is kept on the later attempts. Prints retention stats.
+with --all_attempts to show whether success is kept on the later attempts (0 = never succeeds). Prints retention stats.
+--policy <ppo_clutter ckpt> instead of --sel/--motor: an end-to-end image policy (e.g. Markov RL); attempts are then
+labelled by the object it lifted (it has no explicit pick).
 """
 import argparse
 from pathlib import Path
@@ -29,8 +31,10 @@ GREEN, RED = "#0E7A51", "#B0302A"
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--sel", required=True)
-    p.add_argument("--motor", required=True)
+    p.add_argument("--sel", default=None)
+    p.add_argument("--motor", default=None)
+    p.add_argument("--policy", default=None, help="end-to-end ppo_clutter checkpoint (instead of --sel/--motor)")
+    p.add_argument("--label", default="ICL index selector", help="policy name for the figure title")
     p.add_argument("--split", default="test_bg", choices=["val", "test", "test_bg"])
     p.add_argument("--n", type=int, default=48)
     p.add_argument("--rows", type=int, default=5)
@@ -43,20 +47,27 @@ def main():
     p.add_argument("--first", type=int, nargs="+", default=None, help="1-based first-success attempt of each shown row")
     a = p.parse_args()
 
-    sk = torch.load(a.sel, map_location="cuda")
+    sk = torch.load(a.sel or a.policy, map_location="cuda")
     sa = sk["args"]
-    K = sa["K"]
+    K = 4 if a.policy else sa["K"]
     E = MultiAttemptEnv("clutter", a.n, K, "sparse", None, 0.98, seed=a.seed, cue_shape=CUE_SHAPE, success_bit=True,
                         sim_kwargs=dict(render_mode="rgb_array", human_render_camera_configs=dict(
                             width=a.res, height=a.res, pose=sapien_utils.look_at([0.25, 0.42, 0.42], [-0.05, 0.0, 0.05]))))
     E.continue_on_success = True
     dev, N = E.dev, E.N
-    mk = torch.load(a.motor, map_location=dev)
-    motor = ClutterAgent("markov", E.obs_dim, E.priv_dim, E.act_dim, N, E.TD, mk["args"]["K"], cue_input="index").to(dev)
-    motor.load_state_dict(mk["agent"])
-    sel = Selector(N, E.TD, K, sa["cue_input"], sa.get("history", True)).to(dev)
-    sel.load_state_dict(sk["sel"])
-    agent = SelectAgent(sel, motor, E).eval()
+    if a.policy:
+        agent = ClutterAgent(sa["agent"], E.obs_dim, E.priv_dim, E.act_dim, N, E.TD, sa["K"], cue_input=sa["cue_input"],
+                             resnet_res=sa.get("resnet_res", 64)).to(dev)
+        agent.load_state_dict(sk["agent"])
+        agent.eval()
+        agent.c = torch.full((a.n,), -1, device=dev)  # no explicit pick
+    else:
+        mk = torch.load(a.motor, map_location=dev)
+        motor = ClutterAgent("markov", E.obs_dim, E.priv_dim, E.act_dim, N, E.TD, mk["args"]["K"], cue_input="index").to(dev)
+        motor.load_state_dict(mk["agent"])
+        sel = Selector(N, E.TD, K, sa["cue_input"], sa.get("history", True)).to(dev)
+        sel.load_state_dict(sk["sel"])
+        agent = SelectAgent(sel, motor, E).eval()
 
     data = obj_cue.load_cues(dev)
     if a.split == "test_bg":
@@ -110,7 +121,7 @@ def main():
         rng = np.random.default_rng(a.seed)
         rows = []
         for f1 in a.first:
-            pool = [i for i in np.nonzero(first == f1 - 1)[0] if i not in rows]
+            pool = [i for i in np.nonzero(first == (f1 - 1 if f1 > 0 else K))[0] if i not in rows]
             if pool:
                 rows.append(int(rng.choice(pool)))
     for f1 in range(K - 1):  # retention: success on every later attempt given the first success at attempt f1+1
@@ -134,7 +145,11 @@ def main():
                 ax.axis("off")
                 continue
             ax.imshow(frames[i, kk])
-            if succ[i, kk]:
+            if pick[i, kk] < 0:  # end-to-end policy: label by what it lifted
+                col = GREEN if succ[i, kk] else RED
+                lab = f"{kk + 1}: lifted {NAMES[hit[i, kk]]}" if hit[i, kk] >= 0 else f"{kk + 1}: no lift"
+                lab += " ✓" if succ[i, kk] else " ✗"
+            elif succ[i, kk]:
                 lab, col = f"{kk + 1}: {NAMES[pick[i, kk]]} ✓", GREEN
             elif hit[i, kk] >= 0 and hit[i, kk] != pick[i, kk]:
                 lab, col = f"{kk + 1}: {NAMES[pick[i, kk]]} ✗ (lifted {NAMES[hit[i, kk]]})", RED
@@ -149,7 +164,7 @@ def main():
         for ax in axs[r]:
             ax.set_xticks([])
             ax.set_yticks([])
-    fig.suptitle(f"ICL index selector rollouts ({a.split}, clean cue): cue, then end of each attempt in order", fontsize=10,
+    fig.suptitle(f"{a.label} rollouts ({a.split}, clean cue): cue, then end of each attempt in order", fontsize=10,
                  y=0.995)
     fig.subplots_adjust(top=0.95)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
@@ -184,14 +199,14 @@ def write_videos(a, seq, rows, cu, tg, pick, hit, succ, first, K):
             fr = np.zeros((R + 56, 2 * R, 3), np.uint8)
             fr[56:, :R], fr[56:, R:] = cue, img[i]
             put(fr, f"cue: {NAMES[tg[i]]}", 22)
-            cv2.putText(fr, f"attempt {k + 1}/{K}: picks {NAMES[pick[i, k]]}", (R + 8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+            cv2.putText(fr, f"attempt {k + 1}/{K}" + (f": picks {NAMES[pick[i, k]]}" if pick[i, k] >= 0 else ""), (R + 8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                         (255, 255, 255), 1, cv2.LINE_AA)
             fr2 = fr.copy()
             out.append(fr)
             if ended:
                 if succ[i, k]:
                     msg, col = "success!", (60, 200, 120)
-                elif hit[i, k] >= 0 and hit[i, k] != pick[i, k]:
+                elif hit[i, k] >= 0 and hit[i, k] != pick[i, k]:  # (pick -1: end-to-end policy)
                     msg, col = f"fail: lifted {NAMES[hit[i, k]]}", rgb(RED)
                 elif hit[i, k] >= 0:
                     msg, col = "fail: wrong object", rgb(RED)
