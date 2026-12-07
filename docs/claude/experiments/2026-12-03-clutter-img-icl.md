@@ -153,8 +153,10 @@ At each attempt start a selector (resnet18 cue encoder + TFEnc over attempt toke
   - clean val/test ≈.98 flat
   - Oracle (new motor, true index) on test_bg: .98.
   - Plot: `logs/runs/clutter-select-newmotor-s0/perf_k_test_bg_clean.png`.
-- **Controls** (pending):
-  - Markov RL resnet18 fine-tuned on noisy cues, α ~ U(0,1), 40M steps (`clutter-markov-r18-noisyft-s{0,1}`, 574885/574890).
-  - Selector with `--no-history` + new motor (`clutter-select-newmotor-nohist-s{0,1}`, 574979/80).
-  - Question: how much of the attempt-1 gap over Markov RL is noise robustness vs search?
+- **Controls** (test_bg clean perf@k):
+  - Selector `--no-history` + new motor (`clutter-select-newmotor-nohist-s{0,1}`): flat .68/.68/.68/.68. It repeats its pick, so attempt 1 equals the full selector's (.70).
+  - Markov RL resnet18 fine-tuned on noisy cues, α ~ U(0,1), 40M (`clutter-markov-r18-noisyft-s0`): flat .56/.54/.56/.55 (clean-trained: .21). Val clean .81, val noisy .64.
+  - s1 crashed at 25M when /gpfs/projects filled up (torch.save); resumed as job 584464.
+  - **Conclusion:** the selector's attempt-1 edge over clean Markov RL comes from noise training (Markov .21 → .56) plus the supervised pick and the better motor (.56 → .68). History adds the climb .68 → .94.
+  - Plot: `logs/runs/clutter-select-newmotor-s0/perf_k_test_bg_clean_controls.png`.
 
