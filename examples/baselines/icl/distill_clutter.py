@@ -10,7 +10,12 @@ the states and the history are on-policy); at every step the student's action me
 teacher's mean action for the same state. Under an ambiguous cue the only way to match the teacher on later attempts
 is to read the history (what was lifted, did it succeed) -> warm start for history use; fine-tune with ppo_clutter.py
 --agent icl --init_from <this run>/checkpoints/final.pt.
-The critic is also regressed onto the student's GAE returns (ppo_clutter reward) so the PPO fine-tune starts with a
+Expert mixing (--expert_p): at the start of each meta-episode every attempt k is independently handed to the TEACHER
+with probability p (teacher mean action, executed on the real env). Its states are still stored with the student's
+inputs (noisy cue + history) and teacher labels, so the dataset is unchanged in form, but the histories now contain
+early successes. p decays linearly from --expert_p to --expert_p_end over the first --expert_decay of training, so
+the last part is pure student (on-policy critic for PPO).
+The critic is also regressed onto GAE returns (ppo_clutter reward), on STUDENT-acted steps only, so the PPO fine-tune starts with a
 fitted critic; the detached target probe is trained for diagnostics.
 Outputs: logs/runs/<name>/ (metrics.jsonl, train.log via stdout, checkpoints/{last,final}.pt); resumes from last.pt.
 """
@@ -45,6 +50,9 @@ def parse():
     p.add_argument("--shaping", type=float, default=1.0)
     p.add_argument("--alpha_max", type=float, default=1.0, help="cue noise a ~ U(0, alpha_max), one per meta-episode")
     p.add_argument("--rollout_mean", action="store_true", help="student executes its mean action (default: samples)")
+    p.add_argument("--expert_p", type=float, default=0.0, help="P(an attempt is executed by the teacher) at the start")
+    p.add_argument("--expert_p_end", type=float, default=0.0)
+    p.add_argument("--expert_decay", type=float, default=0.67, help="fraction of training over which p decays to p_end")
     p.add_argument("--cue_input", default="resnet18")
     p.add_argument("--init_from", required=False, default=None, help="student warm start (Markov image policy)")
     p.add_argument("--teacher", required=True, help="frozen Markov policy checkpoint that sees the true goal")
@@ -119,23 +127,33 @@ def main():
     z = lambda *s, dt=torch.float: torch.zeros(T, n, *s, dtype=dt, device=dev)  # noqa: E731
     b_obs, b_priv, b_cue = z(E.obs_dim), z(E.priv_dim), z(*CUE_SHAPE, dt=torch.float16)
     b_tok, b_k, b_t, b_tgt, b_alpha = z(K, E.TD), z(dt=torch.long), z(), z(dt=torch.long), z()
-    b_ta, b_r, b_done, b_v = z(E.act_dim), z(), z(), z()
+    b_ta, b_r, b_done, b_v, b_st = z(E.act_dim), z(), z(), z(), z()  # b_st: 1 if the student acted
 
     AN = AttemptNoise(n, K, CUE_SHAPE, dev)  # lam = 0: one noise level a ~ U(0, alpha_max) shared by all K attempts
 
-    def restart():
+    expert = torch.zeros(n, K, dtype=torch.bool, device=dev)  # which attempts of the current meta-episode the teacher runs
+    p_now = lambda it: args.expert_p_end + (args.expert_p - args.expert_p_end) * max(  # noqa: E731
+        0.0, 1.0 - it / max(1.0, args.expert_decay * n_iters))
+
+    def draw_expert(idx, p):
+        expert[idx] = torch.rand(len(idx), K, device=dev) < p
+
+    def restart(p):
         x, y = E.sample_cues(data["train"], n, 0.0)
         E.begin(torch.arange(n, device=dev), x, y)
         AN.new(torch.arange(n, device=dev), x, args.alpha_max, 0.0)
+        draw_expert(torch.arange(n, device=dev), p)
 
     def zero_stats():
-        return dict(ends_k=torch.zeros(K, device=dev), succ_k=torch.zeros(K, device=dev))
+        return dict(ends_k=torch.zeros(K, device=dev), succ_k=torch.zeros(K, device=dev),
+                    s_ends_k=torch.zeros(K, device=dev), s_succ_k=torch.zeros(K, device=dev))
 
     stats = zero_stats()
     t_start, t_ck = time.time(), time.time()
     if it0 < n_iters:
-        restart()
+        restart(p_now(it0))
     for it in range(it0, n_iters):
+        p = p_now(it)
         agent.eval()
         with torch.no_grad():
             for s in range(T):
@@ -147,12 +165,16 @@ def main():
                 b_ta[s] = tmean
                 mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k)
                 a = mean if args.rollout_mean else agent.dist(mean).sample()
+                ex = expert.gather(1, E.k.clamp(max=K - 1)[:, None]).squeeze(1)
+                a = torch.where(ex[:, None], tmean, a)
+                b_st[s] = (~ex).float()
                 b_v[s] = agent.value(E.obs, b_priv[s], E.t_frac(), E.k_frac(), E.tok)
                 k_before = E.k.clone()
                 o = E.step(a, auto_reset_data=data["train"], alpha_max=0.0)
                 if o["done"].any():
                     di = o["done"].nonzero().squeeze(1)
                     AN.new(di, E.cue[di], args.alpha_max, 0.0)
+                    draw_expert(di, p)
                 fail_end = o["done"] & ~o["success"]
                 b_r[s] = (o["success"].float() + args.shaping * o["phi_end"] * fail_end.float()) / (1 - args.gamma) \
                     + args.shaping * E.phi * (~o["done"]).float()
@@ -162,6 +184,9 @@ def main():
                 kb = k_before.clamp(max=K - 1)
                 stats["ends_k"].index_add_(0, kb[en], torch.ones_like(kb[en], dtype=torch.float))
                 stats["succ_k"].index_add_(0, kb[en], o["success"][en].float())
+                se_ = en & ~ex  # attempts the student executed
+                stats["s_ends_k"].index_add_(0, kb[se_], torch.ones_like(kb[se_], dtype=torch.float))
+                stats["s_succ_k"].index_add_(0, kb[se_], o["success"][se_].float())
             next_v = agent.value(E.obs, E.priv(), E.t_frac(), E.k_frac(), E.tok)
             adv = torch.zeros_like(b_r)
             last = torch.zeros(n, device=dev)
@@ -175,8 +200,8 @@ def main():
         B = T * n
         mb = B // args.num_minibatches
         fl = lambda x: x.reshape(B, *x.shape[2:])  # noqa: E731
-        f_obs, f_priv, f_cue, f_tok, f_k, f_t, f_tgt, f_ta, f_ret, f_al = (
-            fl(x) for x in (b_obs, b_priv, b_cue, b_tok, b_k, b_t, b_tgt, b_ta, ret, b_alpha))
+        f_obs, f_priv, f_cue, f_tok, f_k, f_t, f_tgt, f_ta, f_ret, f_al, f_st = (
+            fl(x) for x in (b_obs, b_priv, b_cue, b_tok, b_k, b_t, b_tgt, b_ta, ret, b_alpha, b_st))
         se_k = torch.zeros(K, device=dev)  # per-attempt imitation MSE (and for high-noise cues, a > .7)
         se_hk, cnt_k, cnt_hk = (torch.zeros(K, device=dev) for _ in range(3))
         for ep in range(args.update_epochs):
@@ -188,7 +213,7 @@ def main():
                 bc = se.mean()
                 probe_ce = F.cross_entropy(pl, f_tgt[j])
                 v = agent.value(f_obs[j], f_priv[j], f_t[j], f_k[j].float() / K, f_tok[j])
-                v_loss = 0.5 * ((v - f_ret[j]) ** 2).mean()
+                v_loss = 0.5 * (f_st[j] * (v - f_ret[j]) ** 2).sum() / f_st[j].sum().clamp(min=1)  # student steps only
                 loss = bc + probe_ce + args.vf_coef * v_loss
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -213,6 +238,9 @@ def main():
             m.update({f"bc_mse_hinoise_k{k + 1}": v for k, v in enumerate(mse_hk)})
             pk = (stats["succ_k"] / stats["ends_k"].clamp(min=1)).tolist()
             m.update({f"train_perf{k + 1}": v for k, v in enumerate(pk)})
+            spk = (stats["s_succ_k"] / stats["s_ends_k"].clamp(min=1)).tolist()
+            m.update({f"train_student_perf{k + 1}": v for k, v in enumerate(spk)})
+            m["expert_p"] = p
             stats = zero_stats()
             if it1 % args.eval_every == 0 or it1 == n_iters:
                 ev = evaluate(agent, E, data, args.eval_n, False, args.eval_splits)
@@ -221,11 +249,12 @@ def main():
                         m[f"eval/{key}/perf{k + 1}"] = r["perf_at_k"][k]
                         m[f"eval/{key}/pass{k + 1}"] = r["success_within"][k]
                         m[f"eval/{key}/probe{k + 1}"] = r["probe_acc_by_attempt"][k]
-                restart()
+                restart(p)
             run.log(gstep, m)
             evs = " ".join(f"{'/'.join(k.split('/')[1:3])}:{'/'.join(f'{m[k[:-1] + str(i)]:.2f}' for i in range(1, K + 1))}"
                            for k in m if k.startswith("eval/") and k.endswith("/perf1"))
-            print(f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} perf@k {'/'.join(f'{x:.2f}' for x in pk)} "
+            print(f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} p {p:.2f} perf@k {'/'.join(f'{x:.2f}' for x in pk)} "
+                  f"student perf@k {'/'.join(f'{x:.2f}' for x in spk)} "
                   f"mse@k {'/'.join(f'{x:.4f}' for x in mse_k)} mse_hi@k {'/'.join(f'{x:.4f}' for x in mse_hk)} "
                   f"probe_ce {m['probe_ce']:.2f} v {m['v_loss']:.2f} gn {'/'.join(f'{g:.2f}' for g in gnorm)}"
                   + (" | " + evs if evs else ""), flush=True)
