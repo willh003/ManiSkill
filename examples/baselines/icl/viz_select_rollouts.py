@@ -1,0 +1,202 @@
+"""Figure of ICL index-selector rollouts: the cue image, then the end of each attempt in order (local: needs a renderer).
+
+python viz_select_rollouts.py --sel logs/runs/clutter-select-newmotor-s0/checkpoints/final.pt \
+    --motor logs/runs/clutter-idx-k1-g97-nobonus-s0/checkpoints/final.pt --split test_bg --out fig.png
+Runs --n clean cues from the split (deterministic, K attempts forced), renders every step, and keeps the last frame of
+each attempt. Rows: a few episodes (first-try successes, successes after search, failures); attempts after the first
+success are left out.
+"""
+import argparse
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+
+import obj_cue
+from attempt_env import MultiAttemptEnv
+from mani_skill.utils import sapien_utils
+from ppo_clutter import CUE_SHAPE, ClutterAgent
+from select_clutter import SelectAgent, Selector
+
+NAMES = ["Rubik's cube", "foam brick", "banana", "tennis ball", "lemon"]
+GREEN, RED = "#0E7A51", "#B0302A"
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--sel", required=True)
+    p.add_argument("--motor", required=True)
+    p.add_argument("--split", default="test_bg", choices=["val", "test", "test_bg"])
+    p.add_argument("--n", type=int, default=48)
+    p.add_argument("--rows", type=int, default=5)
+    p.add_argument("--res", type=int, default=256)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out", required=True)
+    p.add_argument("--video", action="store_true", help="also write one mp4 per shown episode + a stacked mp4")
+    p.add_argument("--fps", type=int, default=15)
+    a = p.parse_args()
+
+    sk = torch.load(a.sel, map_location="cuda")
+    sa = sk["args"]
+    K = sa["K"]
+    E = MultiAttemptEnv("clutter", a.n, K, "sparse", None, 0.98, seed=a.seed, cue_shape=CUE_SHAPE, success_bit=True,
+                        sim_kwargs=dict(render_mode="rgb_array", human_render_camera_configs=dict(
+                            width=a.res, height=a.res, pose=sapien_utils.look_at([0.25, 0.42, 0.42], [-0.05, 0.0, 0.05]))))
+    E.continue_on_success = True
+    dev, N = E.dev, E.N
+    mk = torch.load(a.motor, map_location=dev)
+    motor = ClutterAgent("markov", E.obs_dim, E.priv_dim, E.act_dim, N, E.TD, mk["args"]["K"], cue_input="index").to(dev)
+    motor.load_state_dict(mk["agent"])
+    sel = Selector(N, E.TD, K, sa["cue_input"], sa.get("history", True)).to(dev)
+    sel.load_state_dict(sk["sel"])
+    agent = SelectAgent(sel, motor, E).eval()
+
+    data = obj_cue.load_cues(dev)
+    if a.split == "test_bg":
+        d = np.load(obj_cue.DATA / "objimg64_shift.npz")
+        x8 = torch.from_numpy(np.concatenate([d["x_bg_noise"], d["x_bg_stripes"]])).to(dev)
+        y = torch.from_numpy(np.concatenate([d["y_bg_noise"], d["y_bg_stripes"]])).long().to(dev)
+    else:
+        x8, y = data[a.split]
+    g = torch.Generator(device=dev).manual_seed(a.seed)
+    idx = torch.randperm(len(y), device=dev, generator=g)[: a.n]
+    cue, tgt = x8[idx].float() / 255, y[idx]
+
+    m = a.n
+    E.active[:] = False
+    E.begin(torch.arange(m, device=dev), cue, tgt)
+    pick = np.full((m, K), -1)
+    hit = np.full((m, K), -1)
+    succ = np.zeros((m, K), bool)
+    frames = np.zeros((m, K, a.res, a.res, 3), np.uint8)
+    seq = []  # per step: (render (m,H,W,3) uint8, attempt index (m,)) for --video
+    with torch.no_grad():
+        for _ in range(K * E.T_att + 1):
+            live = E.active.clone()
+            img = E.env.render()
+            img = (img.cpu().numpy() if torch.is_tensor(img) else np.asarray(img))[..., :3]
+            mean, _ = agent.mean(E.obs, E.t_frac(), E.cue, E.tok, E.k, E.target)
+            k0 = E.k.clone().cpu().numpy()
+            st = (live & (E.t == 0)).cpu().numpy()
+            c = agent.c.cpu().numpy()
+            for i in np.nonzero(st)[0]:
+                pick[i, min(k0[i], K - 1)] = c[i]
+            if a.video:
+                seq.append((img.astype(np.uint8), k0.copy()))
+            o = E.step(mean)
+            en = (live & o["ended"]).cpu().numpy()
+            h, s = o["hit"].cpu().numpy(), (live & o["success"]).cpu().numpy()
+            for i in np.nonzero(en)[0]:
+                kk = min(k0[i], K - 1)
+                frames[i, kk], hit[i, kk], succ[i, kk] = img[i], h[i], s[i]
+            if not E.active.any():
+                break
+
+    first = np.where(succ.any(1), succ.argmax(1), K)  # attempt index of the first success (K = never)
+    print("first-success attempt histogram (1..K, never):", np.bincount(first, minlength=K + 1).tolist())
+    # rows: one first-try success, then successes after search (latest first), then a failure if any
+    order = [i for i in np.argsort(-first) if first[i] < K and first[i] > 0]
+    rows = [i for i in np.nonzero(first == 0)[0][:1]] + order[: a.rows - 2]
+    rows += [i for i in np.nonzero(first == K)[0][:1]] or order[a.rows - 2: a.rows - 1]
+    rows = rows[: a.rows]
+
+    tg = tgt.cpu().numpy()
+    cu = (cue.cpu().numpy().transpose(0, 2, 3, 1) * 255).astype(np.uint8)
+    fig, axs = plt.subplots(len(rows), K + 1, figsize=(2.1 * (K + 1), 2.35 * len(rows)), dpi=150,
+                            gridspec_kw=dict(wspace=0.06, hspace=0.32))
+    axs = np.atleast_2d(axs)
+    for r, i in enumerate(rows):
+        ax = axs[r, 0]
+        ax.imshow(cu[i], interpolation="nearest")
+        ax.set_title(f"cue: {NAMES[tg[i]]}", fontsize=8)
+        for kk in range(K):
+            ax = axs[r, kk + 1]
+            if kk > first[i]:
+                ax.axis("off")
+                continue
+            ax.imshow(frames[i, kk])
+            if succ[i, kk]:
+                lab, col = f"{kk + 1}: {NAMES[pick[i, kk]]} ✓", GREEN
+            elif hit[i, kk] >= 0 and hit[i, kk] != pick[i, kk]:
+                lab, col = f"{kk + 1}: {NAMES[pick[i, kk]]} ✗ (lifted {NAMES[hit[i, kk]]})", RED
+            elif hit[i, kk] >= 0:
+                lab, col = f"{kk + 1}: {NAMES[pick[i, kk]]} ✗", RED
+            else:
+                lab, col = f"{kk + 1}: {NAMES[pick[i, kk]]} ✗ (no lift)", RED
+            ax.set_title(lab, fontsize=8, color=col)
+            for sp in ax.spines.values():
+                sp.set_edgecolor(col)
+                sp.set_linewidth(2)
+        for ax in axs[r]:
+            ax.set_xticks([])
+            ax.set_yticks([])
+    fig.suptitle(f"ICL index selector rollouts ({a.split}, clean cue): cue, then end of each attempt in order", fontsize=10,
+                 y=0.995)
+    fig.subplots_adjust(top=0.95)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(a.out, bbox_inches="tight")
+    print("wrote", a.out)
+    if a.video:
+        write_videos(a, seq, rows, cu, tg, pick, hit, succ, first, K)
+
+
+def put(img, s, y, col=(255, 255, 255), scale=0.5):
+    import cv2
+    cv2.putText(img, s, (8, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.putText(img, s, (8, y), cv2.FONT_HERSHEY_SIMPLEX, scale, col, 1, cv2.LINE_AA)
+
+
+def write_videos(a, seq, rows, cu, tg, pick, hit, succ, first, K):
+    """Per episode: [cue | robot view] with a caption bar; each attempt's end frame is held ~1 s with its result."""
+    import cv2
+    import imageio
+    R, hold = a.res, int(1.0 * a.fps)
+    rgb = lambda h: tuple(int(h[j:j + 2], 16) for j in (1, 3, 5))
+    clips = []
+    for i in rows:
+        cue = cv2.resize(cu[i], (R, R), interpolation=cv2.INTER_NEAREST)
+        last_k = min(first[i], K - 1)
+        out = []
+        for t, (img, kk) in enumerate(seq):
+            k = int(kk[i])
+            if k > last_k:
+                break
+            ended = t + 1 == len(seq) or int(seq[t + 1][1][i]) != k
+            fr = np.zeros((R + 56, 2 * R, 3), np.uint8)
+            fr[56:, :R], fr[56:, R:] = cue, img[i]
+            put(fr, f"cue: {NAMES[tg[i]]}", 22)
+            cv2.putText(fr, f"attempt {k + 1}/{K}: picks {NAMES[pick[i, k]]}", (R + 8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (255, 255, 255), 1, cv2.LINE_AA)
+            fr2 = fr.copy()
+            out.append(fr)
+            if ended:
+                if succ[i, k]:
+                    msg, col = "success!", (60, 200, 120)
+                elif hit[i, k] >= 0 and hit[i, k] != pick[i, k]:
+                    msg, col = f"fail: lifted {NAMES[hit[i, k]]}", rgb(RED)
+                elif hit[i, k] >= 0:
+                    msg, col = "fail: wrong object", rgb(RED)
+                else:
+                    msg, col = "fail: no lift", rgb(RED)
+                cv2.rectangle(fr2, (R, 56), (2 * R - 1, R + 55), col, 6)
+                cv2.putText(fr2, msg, (R + 8, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
+                out += [fr2] * hold
+                if k == last_k:
+                    break
+        clips.append(out)
+        nm = "".join(ch for ch in NAMES[tg[i]] if ch.isalnum() or ch == " ").replace(" ", "_")
+        f = Path(a.out).with_name(f"{Path(a.out).stem}_ep{len(clips)}_{nm}.mp4")
+        imageio.mimsave(f, out, fps=a.fps, macro_block_size=8)
+        print("wrote", f)
+    L = max(len(c) for c in clips)
+    stack = [np.concatenate([c[min(t, len(c) - 1)] for c in clips], 0) for t in range(L)]
+    f = Path(a.out).with_suffix(".mp4")
+    imageio.mimsave(f, stack, fps=a.fps, macro_block_size=8)
+    print("wrote", f)
+
+
+if __name__ == "__main__":
+    main()
