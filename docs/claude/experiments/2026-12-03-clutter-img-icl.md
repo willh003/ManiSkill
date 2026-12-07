@@ -128,6 +128,16 @@ Runs `icl-clutter-img-{markov,icl-gru}-s*` and `icl-clutter-img-oracle`, at comm
 
 - **Result:** the distill step does learn to use history (train high-noise MSE falls over attempts, e.g. s0 .065 → .032), but the PPO fine-tune goes back to flat perf@k (val noisy s0 .75/.74/.75/.75, s1 .73/.72/.72/.72; clean ~.90). Most failures are timeouts (no lift), so the motor is the bottleneck.
 
+## Distillation v2: strong teacher + expert-executed attempts (`distill_clutter.py --expert_p`, commit 8ba38b6)
+Changes vs v1:
+- Teacher is the retrained .98 index motor `clutter-idx-k1-g97-nobonus-s{s}` (v1 used the .86 one).
+- Expert mixing: at each meta-episode start, each attempt is independently given to the teacher with probability p. The teacher executes its mean action. Its states are stored with the student's inputs (noisy cue + history) and teacher labels, so histories contain early successes and the student learns to read them.
+  - p = .5, decaying linearly to 0 over the first 2/3 of 30M, so the last 10M are pure student.
+- The critic is fit only on student-executed steps (copied into PPO via init_from).
+- Logs `train_student_perf{k}` (attempts the student executed) besides `train_perf{k}`.
+- Runs: `clutter-img-distill-mix-r18-s{0,1}` (Tillicum 584908 / 584911), then PPO `clutter-img-distill-mix-ppo-r18-s{0,1}` (100M, shared noise; 584909→584910, 584912→584913).
+- Result: pending.
+
 ## Index motor retrain (Markov, `--cue_input index`, K=1, γ .97, λ .9, 60M; commit e68097e)
 Copies the old ppo_icl privileged expert (.97). Runs `clutter-idx-k1-g97-{bonus,nobonus}-s{0,1}` (Tillicum 569788–91).
 Final val clean/noisy perf: bonus s0 .967/.980, s1 .982/.982; nobonus s0 .973/.971, s1 .978/.990 (the old index motor was ≈.88). The fail-end bonus makes no difference; the nobonus motors are used below.
