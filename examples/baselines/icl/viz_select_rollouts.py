@@ -4,7 +4,9 @@ python viz_select_rollouts.py --sel logs/runs/clutter-select-newmotor-s0/checkpo
     --motor logs/runs/clutter-idx-k1-g97-nobonus-s0/checkpoints/final.pt --split test_bg --out fig.png
 Runs --n clean cues from the split (deterministic, K attempts forced), renders every step, and keeps the last frame of
 each attempt. Rows: a few episodes (first-try successes, successes after search, failures); attempts after the first
-success are left out.
+success are left out, unless --all_attempts.
+--first 1 1 2 2: instead pick (seeded, at random) episodes whose FIRST success is at attempt 1, 1, 2, 2 (1-based), e.g.
+with --all_attempts to show whether success is kept on the later attempts. Prints retention stats.
 """
 import argparse
 from pathlib import Path
@@ -37,6 +39,8 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--video", action="store_true", help="also write one mp4 per shown episode + a stacked mp4")
     p.add_argument("--fps", type=int, default=15)
+    p.add_argument("--all_attempts", action="store_true", help="show all K attempts, also after the first success")
+    p.add_argument("--first", type=int, nargs="+", default=None, help="1-based first-success attempt of each shown row")
     a = p.parse_args()
 
     sk = torch.load(a.sel, map_location="cuda")
@@ -102,6 +106,18 @@ def main():
     rows = [i for i in np.nonzero(first == 0)[0][:1]] + order[: a.rows - 2]
     rows += [i for i in np.nonzero(first == K)[0][:1]] or order[a.rows - 2: a.rows - 1]
     rows = rows[: a.rows]
+    if a.first:
+        rng = np.random.default_rng(a.seed)
+        rows = []
+        for f1 in a.first:
+            pool = [i for i in np.nonzero(first == f1 - 1)[0] if i not in rows]
+            if pool:
+                rows.append(int(rng.choice(pool)))
+    for f1 in range(K - 1):  # retention: success on every later attempt given the first success at attempt f1+1
+        m_ = first == f1
+        if m_.any():
+            print(f"first success at attempt {f1 + 1}: n={m_.sum()}, later attempts all succeed {succ[m_, f1:].all(1).mean():.2f}, "
+                  f"later per-attempt success {succ[m_, f1 + 1:].mean():.2f}")
 
     tg = tgt.cpu().numpy()
     cu = (cue.cpu().numpy().transpose(0, 2, 3, 1) * 255).astype(np.uint8)
@@ -114,7 +130,7 @@ def main():
         ax.set_title(f"cue: {NAMES[tg[i]]}", fontsize=8)
         for kk in range(K):
             ax = axs[r, kk + 1]
-            if kk > first[i]:
+            if kk > first[i] and not a.all_attempts:
                 ax.axis("off")
                 continue
             ax.imshow(frames[i, kk])
@@ -158,7 +174,7 @@ def write_videos(a, seq, rows, cu, tg, pick, hit, succ, first, K):
     clips = []
     for i in rows:
         cue = cv2.resize(cu[i], (R, R), interpolation=cv2.INTER_NEAREST)
-        last_k = min(first[i], K - 1)
+        last_k = K - 1 if a.all_attempts else min(first[i], K - 1)
         out = []
         for t, (img, kk) in enumerate(seq):
             k = int(kk[i])
