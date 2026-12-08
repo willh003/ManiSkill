@@ -136,7 +136,11 @@ Changes vs v1:
 - The critic is fit only on student-executed steps (copied into PPO via init_from).
 - Logs `train_student_perf{k}` (attempts the student executed) besides `train_perf{k}`.
 - Runs: `clutter-img-distill-mix-r18-s{0,1}` (Tillicum 584992 / 584995 crashed at 1M and 7M because /gpfs/projects was full; run dirs and logs/slurm are now symlinks into /gpfs/scrubbed/wph52/; resumed as 585426 / 585432), then PPO `clutter-img-distill-mix-ppo-r18-s{0,1}` (100M, shared noise; 585427→585431, 585433→585434).
-- Result: pending.
+- Distill result (30M, final eval, deterministic, perf@k attempt 1→4):
+  - s0: val clean .93→.98, val noisy .73→.77, test_bg clean .72→.76, test_bg noisy .59→.62; train rollouts (sampled, p=0) .70→.82.
+  - s1: val clean .97→.97, val noisy .77→.78, test_bg clean .74→.75, test_bg noisy .60→.61; train rollouts .76→.85.
+  - vs v1 at 30M: higher everywhere (test_bg clean ≈.73 vs ≈.65 at attempt 1), still a small eval gain over attempts (≤.04), large gain in sampled train rollouts.
+  - Final ckpts copied locally (logs/runs/clutter-img-distill-mix-r18-s{0,1}/checkpoints/final.pt). PPO: pending.
 
 ## Index motor retrain (Markov, `--cue_input index`, K=1, γ .97, λ .9, 60M; commit e68097e)
 Copies the old ppo_icl privileged expert (.97). Runs `clutter-idx-k1-g97-{bonus,nobonus}-s{0,1}` (Tillicum 569788–91).
