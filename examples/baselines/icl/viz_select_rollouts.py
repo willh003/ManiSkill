@@ -127,6 +127,14 @@ def main():
             pool = [i for i in np.nonzero(first == (f1 - 1 if f1 > 0 else K))[0] if i not in rows]
             if pool:
                 rows.append(int(rng.choice(pool)))
+    for kk in range(K):  # what each attempt lifted (-1 = nothing)
+        h_ = hit[:, kk]
+        print(f"attempt {kk + 1}: success {succ[:, kk].mean():.2f}, no lift {(h_ < 0).mean():.2f}, lifted "
+              + ", ".join(f"{NAMES[o]} {(h_ == o).mean():.2f}" for o in range(N)))
+    sw = [(hit[i, kk] >= 0 and not succ[i, kk], hit[i, kk + 1]) for i in range(m) for kk in range(K - 1)]
+    nxt = [h for w, h in sw if w]
+    if nxt:  # after a wrong lift, the next attempt
+        print(f"after a wrong lift: next attempt no lift {np.mean([h < 0 for h in nxt]):.2f} (n={len(nxt)})")
     for f1 in range(K - 1):  # retention: success on every later attempt given the first success at attempt f1+1
         m_ = first == f1
         if m_.any():
