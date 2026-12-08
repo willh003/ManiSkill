@@ -9,6 +9,9 @@ success are left out, unless --all_attempts.
 with --all_attempts to show whether success is kept on the later attempts (0 = never succeeds). Prints retention stats.
 --policy <ppo_clutter ckpt> instead of --sel/--motor: an end-to-end image policy (e.g. Markov RL); attempts are then
 labelled by the object it lifted (it has no explicit pick).
+--pattern WMS: keep only episodes whose attempts match, per attempt, W = wrong object (pick != target, failed),
+M = picked the target but failed, S = success, . = anything (frames are kept only for still-matching episodes, so --n
+can be large). --bg stripes|noise restricts test_bg to one background family.
 """
 import argparse
 from pathlib import Path
@@ -43,6 +46,8 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--video", action="store_true", help="also write one mp4 per shown episode + a stacked mp4")
     p.add_argument("--fps", type=int, default=15)
+    p.add_argument("--pattern", default=None)
+    p.add_argument("--bg", default="both", choices=["both", "noise", "stripes"])
     p.add_argument("--alpha", type=float, default=0.0, help="cue noise: (1-alpha) image + alpha U(0,1) noise, all attempts")
     p.add_argument("--all_attempts", action="store_true", help="show all K attempts, also after the first success")
     p.add_argument("--first", type=int, nargs="+", default=None, help="1-based first-success attempt of each shown row")
@@ -73,8 +78,9 @@ def main():
     data = obj_cue.load_cues(dev)
     if a.split == "test_bg":
         d = np.load(obj_cue.DATA / "objimg64_shift.npz")
-        x8 = torch.from_numpy(np.concatenate([d["x_bg_noise"], d["x_bg_stripes"]])).to(dev)
-        y = torch.from_numpy(np.concatenate([d["y_bg_noise"], d["y_bg_stripes"]])).long().to(dev)
+        fam = ["noise", "stripes"] if a.bg == "both" else [a.bg]
+        x8 = torch.from_numpy(np.concatenate([d[f"x_bg_{b}"] for b in fam])).to(dev)
+        y = torch.from_numpy(np.concatenate([d[f"y_bg_{b}"] for b in fam])).long().to(dev)
     else:
         x8, y = data[a.split]
     g = torch.Generator(device=dev).manual_seed(a.seed)
@@ -90,7 +96,16 @@ def main():
     hit = np.full((m, K), -1)
     succ = np.zeros((m, K), bool)
     frames = np.zeros((m, K, a.res, a.res, 3), np.uint8)
-    seq = []  # per step: (render (m,H,W,3) uint8, attempt index (m,)) for --video
+    seq = []  # per step: ({env: render (H,W,3) uint8} for still-matching envs, attempt index (m,)) for --video
+    alive = np.ones(m, bool)
+    tg_np = tgt.cpu().numpy()
+
+    def matches(i, kk):
+        if not a.pattern or kk >= len(a.pattern):
+            return True
+        ch, p_ = a.pattern[kk], pick[i, kk] if pick[i, kk] >= 0 else hit[i, kk]
+        return {"S": succ[i, kk], "W": not succ[i, kk] and p_ >= 0 and p_ != tg_np[i],
+                "M": not succ[i, kk] and p_ == tg_np[i], ".": True}[ch]
     with torch.no_grad():
         for _ in range(K * E.T_att + 1):
             live = E.active.clone()
@@ -101,18 +116,34 @@ def main():
             st = (live & (E.t == 0)).cpu().numpy()
             c = agent.c.cpu().numpy()
             for i in np.nonzero(st)[0]:
-                pick[i, min(k0[i], K - 1)] = c[i]
+                kk = min(k0[i], K - 1)
+                pick[i, kk] = c[i]
+                if a.pattern and alive[i] and kk < len(a.pattern) and c[i] >= 0 and (
+                        (a.pattern[kk] == "W" and c[i] == tg_np[i]) or (a.pattern[kk] in "MS" and c[i] != tg_np[i])):
+                    alive[i] = False  # selector pick already rules the pattern out: stop storing frames
+                    for st_ in seq:
+                        st_[0].pop(i, None)
             if a.video:
-                seq.append((img.astype(np.uint8), k0.copy()))
+                seq.append(({i: img[i].astype(np.uint8) for i in np.nonzero(alive)[0]}, k0.copy()))
             o = E.step(mean)
             en = (live & o["ended"]).cpu().numpy()
             h, s = o["hit"].cpu().numpy(), (live & o["success"]).cpu().numpy()
             for i in np.nonzero(en)[0]:
                 kk = min(k0[i], K - 1)
                 frames[i, kk], hit[i, kk], succ[i, kk] = img[i], h[i], s[i]
+                if alive[i] and not matches(i, kk):
+                    alive[i] = False
+                    for st_ in seq:
+                        st_[0].pop(i, None)
             if not E.active.any():
                 break
 
+    if a.pattern or a.first:  # attempt-outcome strings (W wrong object, M target missed, S success)
+        from collections import Counter
+        code = lambda i, kk: "S" if succ[i, kk] else ("M" if (pick[i, kk] if pick[i, kk] >= 0 else hit[i, kk]) == tg_np[i]
+                                                         else "W")  # noqa: E731
+        cnt = Counter("".join(code(i, kk) for kk in range(K)) for i in range(m))
+        print("attempt strings:", cnt.most_common(12))
     first = np.where(succ.any(1), succ.argmax(1), K)  # attempt index of the first success (K = never)
     print("first-success attempt histogram (1..K, never):", np.bincount(first, minlength=K + 1).tolist())
     # rows: one first-try success, then successes after search (latest first), then a failure if any
@@ -120,6 +151,11 @@ def main():
     rows = [i for i in np.nonzero(first == 0)[0][:1]] + order[: a.rows - 2]
     rows += [i for i in np.nonzero(first == K)[0][:1]] or order[a.rows - 2: a.rows - 1]
     rows = rows[: a.rows]
+    if a.pattern:
+        rows = [int(i) for i in np.nonzero(alive)[0][: a.rows]]
+        print(f"pattern {a.pattern}: {alive.sum()} of {m} episodes match")
+        if not rows:
+            return
     if a.first:
         rng = np.random.default_rng(a.seed)
         rows = []
@@ -209,7 +245,7 @@ def write_videos(a, seq, rows, cu, tg, pick, hit, succ, first, K):
                 break
             ended = t + 1 == len(seq) or int(seq[t + 1][1][i]) != k
             fr = np.zeros((R + 56, 2 * R, 3), np.uint8)
-            fr[56:, :R], fr[56:, R:] = cue, img[i]
+            fr[56:, :R], fr[56:, R:] = cue, img[i]  # img: {env: frame}
             put(fr, f"cue: {NAMES[tg[i]]}", 22)
             cv2.putText(fr, f"attempt {k + 1}/{K}" + (f": picks {NAMES[pick[i, k]]}" if pick[i, k] >= 0 else ""), (R + 8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                         (255, 255, 255), 1, cv2.LINE_AA)
