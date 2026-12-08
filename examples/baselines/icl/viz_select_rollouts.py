@@ -43,6 +43,7 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--video", action="store_true", help="also write one mp4 per shown episode + a stacked mp4")
     p.add_argument("--fps", type=int, default=15)
+    p.add_argument("--alpha", type=float, default=0.0, help="cue noise: (1-alpha) image + alpha U(0,1) noise, all attempts")
     p.add_argument("--all_attempts", action="store_true", help="show all K attempts, also after the first success")
     p.add_argument("--first", type=int, nargs="+", default=None, help="1-based first-success attempt of each shown row")
     a = p.parse_args()
@@ -79,6 +80,8 @@ def main():
     g = torch.Generator(device=dev).manual_seed(a.seed)
     idx = torch.randperm(len(y), device=dev, generator=g)[: a.n]
     cue, tgt = x8[idx].float() / 255, y[idx]
+    if a.alpha > 0:
+        cue = (1 - a.alpha) * cue + a.alpha * torch.rand(cue.shape, device=dev, generator=g)
 
     m = a.n
     E.active[:] = False
@@ -164,7 +167,8 @@ def main():
         for ax in axs[r]:
             ax.set_xticks([])
             ax.set_yticks([])
-    fig.suptitle(f"{a.label} rollouts ({a.split}, clean cue): cue, then end of each attempt in order", fontsize=10,
+    cn = f"noisy cue α={a.alpha:g}" if a.alpha > 0 else "clean cue"
+    fig.suptitle(f"{a.label} rollouts ({a.split}, {cn}): cue, then end of each attempt in order", fontsize=10,
                  y=0.995)
     fig.subplots_adjust(top=0.95)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
