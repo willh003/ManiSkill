@@ -35,7 +35,7 @@ def main():
     p.add_argument("--motor", default=None)
     p.add_argument("--policy", default=None, help="end-to-end ppo_clutter checkpoint (instead of --sel/--motor)")
     p.add_argument("--label", default="ICL index selector", help="policy name for the figure title")
-    p.add_argument("--split", default="test_bg", choices=["val", "test", "test_bg"])
+    p.add_argument("--split", default="test_bg", choices=["train", "val", "test", "test_bg"])
     p.add_argument("--n", type=int, default=48)
     p.add_argument("--rows", type=int, default=5)
     p.add_argument("--res", type=int, default=256)
