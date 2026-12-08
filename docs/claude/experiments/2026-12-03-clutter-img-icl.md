@@ -128,6 +128,13 @@ Runs `icl-clutter-img-{markov,icl-gru}-s*` and `icl-clutter-img-oracle`, at comm
 
 - **Result:** the distill step does learn to use history (train high-noise MSE falls over attempts, e.g. s0 .065 → .032), but the PPO fine-tune goes back to flat perf@k (val noisy s0 .75/.74/.75/.75, s1 .73/.72/.72/.72; clean ~.90). Most failures are timeouts (no lift), so the motor is the bottleneck.
 
+## Bayes-elimination oracle (`eval_elim_clutter.py`, commit see git log)
+Classifier = the trained Markov (no-history) selector `clutter-select-newmotor-nohist-s{s}` (resnet18, CE on the true index from the noisy cue -> p(target | cue)); at each attempt pick argmax over objects not ruled out by feedback (lifted on a failed attempt); after a success keep the lifted object; no-lift rules nothing out. Executed by the same .98 index motor. Runs `clutter-elim-oracle-s{0,1}` (local, 2048 eps per split).
+- test_bg clean (seed mean): .68/.79/.87/.94 vs ICL selector .70/.84/.91/.94, Markov selector .68 flat, true index .98.
+- val/test noisy: s0 .83/.89/.93/.96, s1 .85/.89/.94/.97 (ICL selector ≈ .86→.97).
+- The ICL selector beats elimination with the Markov classifier's order at attempts 2–3 on test_bg, i.e. its learned search order is better than this classifier's posterior ranking under background shift (the classifier is not calibrated there; "Bayes-optimal" only relative to this classifier).
+- Plot: logs/runs/clutter-select-newmotor-s0/perf_k_test_bg_clean_selectors_bayes.png.
+
 ## Distillation v2: strong teacher + expert-executed attempts (`distill_clutter.py --expert_p`, commit 8ba38b6)
 Changes vs v1:
 - Teacher is the retrained .98 index motor `clutter-idx-k1-g97-nobonus-s{s}` (v1 used the .86 one).
