@@ -139,7 +139,7 @@ Changes vs v1:
 - Distill result (30M, final eval, deterministic, perf@k attempt 1→4):
   - s0: val clean .93→.98, val noisy .73→.77, test_bg clean .72→.76, test_bg noisy .59→.62; train rollouts (sampled, p=0) .70→.82.
   - s1: val clean .97→.97, val noisy .77→.78, test_bg clean .74→.75, test_bg noisy .60→.61; train rollouts .76→.85.
-  - vs v1 at 30M: higher everywhere (test_bg clean ≈.73 vs ≈.65 at attempt 1), still a small eval gain over attempts (≤.04), large gain in sampled train rollouts.
+  - vs v1 at 30M (val noisy .61→.62, test_bg clean .57–.62→.62): about +.12 at every attempt; the eval gain over attempts is still small (≤.04), the gain in sampled train rollouts is large (~.1).
   - Final ckpts copied locally (logs/runs/clutter-img-distill-mix-r18-s{0,1}/checkpoints/final.pt). PPO: pending.
 
 ## Index motor retrain (Markov, `--cue_input index`, K=1, γ .97, λ .9, 60M; commit e68097e)
