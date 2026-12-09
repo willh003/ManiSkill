@@ -147,9 +147,18 @@ Changes vs v1:
   - s0: val clean .93→.98, val noisy .73→.77, test_bg clean .72→.76, test_bg noisy .59→.62; train rollouts (sampled, p=0) .70→.82.
   - s1: val clean .97→.97, val noisy .77→.78, test_bg clean .74→.75, test_bg noisy .60→.61; train rollouts .76→.85.
   - vs v1 at 30M (val noisy .61→.62, test_bg clean .57–.62→.62): about +.12 at every attempt; the eval gain over attempts is still small (≤.04), the gain in sampled train rollouts is large (~.1).
-  - Final ckpts copied locally (logs/runs/clutter-img-distill-mix-r18-s{0,1}/checkpoints/final.pt). PPO: pending.
+  - Final ckpts copied locally (logs/runs/clutter-img-distill-mix-r18-s{0,1}/checkpoints/final.pt). PPO: see below.
 - Diagnosis (train images, α=.9, 256 eps): the distilled student mostly does not lift anything (no lift .73: MSE regression to the mean of the teacher's motions toward the 5 objects). The v1 distill→PPO policy commits on attempt 1 (no lift .30, biased to tennis ball / Rubik's) but after a wrong lift the next attempt is a no-lift 87% of the time (success flat .27): it stops trying. Hypothesis: the shaped return (potential penalises wrong grasp/lift; fail-end bonus Phi_end/(1-γ) pays for ending near the target) makes hedging better than committing under uncertainty.
 - Fix being tested: PPO from distill v2 with `--no-fail_end_bonus --shaping 0.25`, runs `clutter-img-distill-mix-ppo-nfb-sh025-r18-s{0,1}` (Tillicum 588955→588956, 588957→588958; run dirs in /gpfs/scrubbed). Compare against the default-reward PPO above.
+- PPO results (100M, deterministic eval, seed mean perf@k attempt 1→4; ckpts + results.json copied to logs/runs/):
+  - default reward: test_bg clean .78→.82, val noisy .81→.85, test a0.9 .26→.41.
+  - no fail-end bonus, shaping .25: test_bg clean .79→.83, val noisy .81→.85, test a0.9 .31→.44.
+  - Both are about +.07 over distill v2 and beat the ICL selector at attempt 1 (.70), but are flat after attempt 2 (selector .94, Bayes-elimination oracle .94 at attempt 4). Plot: logs/plots/clutter_e2e_ppo_nfb_test_bg_clean.png.
+  - α=.9 train contexts (256 eps, `viz_select_rollouts.py --policy ... --split train --alpha 0.9 --all_attempts`), success at attempts 1/2/3/4 and P(no lift on the next attempt | wrong lift):
+    - default s0 .31/.46/.48/.50, .18; s1 .23/.37/.34/.34, .58.
+    - nfb-sh025 s0 .28/.51/.54/.53, .37; s1 .32/.38/.37/.37, .66.
+    - Index selector (64 eps): .42/.66/.86/.86, .05.
+  - Conclusion: the reward change does not fix giving up. Both variants do one real retry (attempt 2) and then repeat attempt 2's outcome; give-up rate is seed-dependent (.18–.66) rather than reward-dependent. Removing the fail-end bonus and lowering shaping is not the cause/fix; the end-to-end policy does not learn multi-step elimination.
 
 ## Index motor retrain (Markov, `--cue_input index`, K=1, γ .97, λ .9, 60M; commit e68097e)
 Copies the old ppo_icl privileged expert (.97). Runs `clutter-idx-k1-g97-{bonus,nobonus}-s{0,1}` (Tillicum 569788–91).
