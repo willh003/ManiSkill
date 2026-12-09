@@ -8,6 +8,10 @@ ONE feed-forward network per agent, every weight trained by PPO (no frozen parts
 bottleneck, no supervised loss reaching the policy):
   markov  a ~ N(motor([obs, t/T_att, CNN(cue)]), std)                         no memory of earlier attempts
   icl     a ~ N(motor([obs, t/T_att, CNN(cue), TFEnc(tokens), k/K]), std)     in-context search over attempt tokens
+  pick    belief bottleneck: logits = pick_head([CNN(cue), TFEnc(tokens), k/K]); at each attempt start c ~ softmax(logits)
+          (eval: argmax), held for the attempt; a ~ N(motor([obs, t/T_att, onehot(c) + p - sg(p)]), std) (straight-through:
+          PPO gradients reach the head / encoders through p = softmax(logits)); the head is also trained by CE on the
+          true target (--probe_aux, non-detached). Motor = index-motor architecture, init from --motor_init.
   probe   belief_probe(features.detach()) -> target logits, cross-entropy in its own optimizer group (diagnostic only:
           never reaches the policy; reported as probe_acc per attempt)
 Critic (asymmetric, training only): [obs, privileged target obs, t/T_att, k/K, all tokens].
@@ -95,7 +99,7 @@ class AttemptNoise:
 class ClutterAgent(nn.Module):
     def __init__(self, agent, obs_dim, priv_dim, act_dim, N, td, K, logstd_init=-0.5, cue_input="image", resnet_res=64):
         super().__init__()
-        assert agent in ("markov", "icl") and cue_input in CUE_INPUTS
+        assert agent in ("markov", "icl", "pick") and cue_input in CUE_INPUTS
         self.agent, self.N, self.K, self.cue_input = agent, N, K, cue_input
         self.probe_aux = False  # True: the probe's CE also trains the shared features (aux loss)
         self.enc = obj_cue.ResNetCueEncoder(res=resnet_res, arch=cue_input) if cue_input.startswith("resnet") else RGBCueEncoder()
@@ -109,9 +113,13 @@ class ClutterAgent(nn.Module):
             self.register_buffer("z_mean", ck["z_mean"])
             self.register_buffer("z_std", ck["z_std"])
             cue_dim = ck["z_dim"]
-        self.hist = TFEnc(td, K) if agent == "icl" else None
+        self.hist = TFEnc(td, K) if agent in ("icl", "pick") else None
         self.feat_dim = cue_dim + (self.hist.out + 1 if self.hist is not None else 0)
-        self.motor = mlp(obs_dim + 1 + self.feat_dim, act_dim, out_std=0.01 * np.sqrt(2))
+        self.motor = mlp(obs_dim + 1 + (N if agent == "pick" else self.feat_dim), act_dim, out_std=0.01 * np.sqrt(2))
+        # pick: chosen object per sub-env (set at attempt starts from self.E.t == 0), sampled while stochastic_pick
+        self.E, self.c, self.stochastic_pick, self.straight_through = None, None, False, True
+        if agent == "pick":
+            self.probe_aux = True
         self.logstd = nn.Parameter(torch.ones(1, act_dim) * logstd_init)
         self.probe = mlp(self.feat_dim, N, n=2, out_std=0.01)
         self.critic = mlp(obs_dim + priv_dim + 2 + K * td, 1, out_std=1.0)
@@ -132,9 +140,26 @@ class ClutterAgent(nn.Module):
             z += [self.hist(tok, k), (k.float() / self.K)[:, None]]
         return torch.cat(z, -1)
 
-    def mean(self, obs, tfrac, cue, tok, k, tgt=None):
-        """Returns (action mean, probe logits on detached features)."""
+    def mean(self, obs, tfrac, cue, tok, k, tgt=None, c=None):
+        """Returns (action mean, probe logits on detached features); pick: (action mean, pick logits).
+        pick: c given (PPO update) or chosen here for sub-envs at an attempt start (self.E.t == 0; rollouts / evals)."""
         f = self.feat(cue, tok, k, tgt)
+        if self.agent == "pick":
+            lg = self.probe(f)
+            if c is None:
+                if self.c is None or len(self.c) != len(obs):
+                    self.c = torch.zeros(len(obs), dtype=torch.long, device=obs.device)
+                st = (self.E.t == 0).nonzero().squeeze(1)
+                if len(st):
+                    with torch.no_grad():
+                        self.c[st] = (torch.distributions.Categorical(logits=lg[st]).sample() if self.stochastic_pick
+                                      else lg[st].argmax(-1))
+                c = self.c
+            x = F.one_hot(c, self.N).float()
+            if self.straight_through:
+                p = lg.softmax(-1)
+                x = x + p - p.detach()
+            return self.motor(torch.cat([obs, tfrac[:, None], x], -1)), lg
         return self.motor(torch.cat([obs, tfrac[:, None], f], -1)), self.probe(f if self.probe_aux else f.detach())
 
     def value(self, obs, priv, tfrac, kfrac, tok):
@@ -146,7 +171,9 @@ class ClutterAgent(nn.Module):
 
 def parse():
     p = argparse.ArgumentParser()
-    p.add_argument("--agent", choices=["markov", "icl"], default="icl")
+    p.add_argument("--agent", choices=["markov", "icl", "pick"], default="icl")
+    p.add_argument("--motor_init", default=None, help="pick: index-motor checkpoint (--cue_input index) for motor.* / logstd")
+    p.add_argument("--no_straight_through", action="store_true", help="pick: motor input is the hard one-hot only")
     p.add_argument("--feedback", choices=["sparse", "unitvec"], default="sparse")
     p.add_argument("--K", type=int, default=5)
     p.add_argument("--T_att", type=int, default=T_ATT["clutter"])
@@ -205,7 +232,9 @@ def parse():
                         "index+image = both; vae = frozen pretrained VAE posterior mean of the cue (train_cue_vae.py); resnet50 / resnet18 = "
                         "ImageNet-pretrained backbone fine-tuned by PPO (lr * --backbone_lr_scale)")
     a = p.parse_args()
-    icl = a.agent == "icl"
+    icl = a.agent in ("icl", "pick")
+    if a.agent == "pick" and a.probe_aux <= 0:
+        a.probe_aux = 1.0
     a.total_timesteps = a.total_timesteps or (100_000_000 if icl else 60_000_000)
     a.lr = a.lr or (1e-4 if icl else 3e-4)
     a.critic_warmup_iters = 5 if (a.critic_warmup_iters is None and icl) else (a.critic_warmup_iters or 0)
@@ -228,7 +257,8 @@ def load_init(agent, path, dev):
         if own[k].shape == v.shape:
             own[k] = v.clone()
             cp.append(k)
-        elif k in ("motor.0.weight", "probe.0.weight") and v.shape[0] == own[k].shape[0] and v.shape[1] < own[k].shape[1]:
+        elif k in ("motor.0.weight", "probe.0.weight") and v.shape[0] == own[k].shape[0] and v.shape[1] < own[k].shape[1] \
+                and not (k == "motor.0.weight" and agent.agent == "pick"):
             w = torch.zeros_like(own[k])  # new input columns (TFEnc, k/K) are the LAST columns
             w[:, : v.shape[1]] = v
             own[k] = w
@@ -281,6 +311,7 @@ def rollout_eval(agent, E, cue, target):
 @torch.no_grad()
 def evaluate(agent, E, data, n, full, splits, full_splits=(), clean_only=False):
     agent.eval()
+    sp, agent.stochastic_pick = agent.stochastic_pick, False
     cont, E.continue_on_success = E.continue_on_success, bool(E.sb)
     res = {}
     sets = [x for sp in splits for x in eval_sets(data, n, full=full and sp in full_splits, splits=(sp,))
@@ -292,6 +323,7 @@ def evaluate(agent, E, data, n, full, splits, full_splits=(), clean_only=False):
         res[key]["probe_acc_by_attempt"] = [float(v) for v in torch.nanmean(r["probe_k"], 0).tolist()]
         del res[key]["mean_return"]
     E.continue_on_success = cont
+    agent.stochastic_pick = sp
     agent.train()
     return res
 
@@ -321,6 +353,13 @@ def main():
             agent.motor[0].weight[:, E.obs_dim + 1: E.obs_dim + 1 + agent.enc.out] = 0.0
     if args.init_from:
         load_init(agent, args.init_from, dev)
+    if args.agent == "pick":
+        agent.E, agent.stochastic_pick, agent.straight_through = E, True, not args.no_straight_through
+        if args.motor_init:
+            mk = torch.load(args.motor_init, map_location=dev)["agent"]
+            agent.motor.load_state_dict({k[6:]: v for k, v in mk.items() if k.startswith("motor.")})
+            agent.logstd.data.copy_(mk["logstd"])
+            print(f"motor_init: motor + logstd from {args.motor_init}")
     critic_p = list(agent.critic.parameters())
     probe_p = list(agent.probe.parameters())
     enc_p = list(agent.enc.parameters())
@@ -361,7 +400,7 @@ def main():
     z = lambda *s, dt=torch.float: torch.zeros(T, n, *s, dtype=dt, device=dev)  # noqa: E731
     b_obs, b_priv, b_cue = z(E.obs_dim), z(E.priv_dim), z(*CUE_SHAPE, dt=torch.float16)
     b_tok, b_k, b_t, b_tgt = z(args.K, E.TD), z(dt=torch.long), z(), z(dt=torch.long)
-    b_a, b_logp, b_r, b_done, b_v = z(E.act_dim), z(), z(), z(), z()
+    b_a, b_logp, b_r, b_done, b_v, b_c = z(E.act_dim), z(), z(), z(), z(), z(dt=torch.long)
 
     def amax(step):
         return ramp(step, [f * args.total_timesteps for f in args.noise_ramp]) if args.train_noise else 0.0
@@ -395,6 +434,8 @@ def main():
                 b_obs[s], b_priv[s], b_cue[s] = E.obs, E.priv(), (E.cue * (0.0 if args.blind_cue else 1.0)).half()
                 b_tok[s], b_k[s], b_t[s], b_tgt[s] = E.tok, E.k, E.t_frac(), E.target
                 mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k, E.target)
+                if agent.c is not None:
+                    b_c[s] = agent.c
                 d = agent.dist(mean)
                 a = d.sample()
                 b_a[s], b_logp[s] = a, d.log_prob(a).sum(1)
@@ -441,7 +482,7 @@ def main():
         mb = B // args.num_minibatches
         fl = lambda x: x.reshape(B, *x.shape[2:])  # noqa: E731
         f_obs, f_priv, f_cue, f_tok, f_k, f_t, f_tgt = (fl(x) for x in (b_obs, b_priv, b_cue, b_tok, b_k, b_t, b_tgt))
-        f_a, f_lp, f_adv, f_ret = fl(b_a), fl(b_logp), fl(adv), fl(ret)
+        f_a, f_lp, f_adv, f_ret, f_c = fl(b_a), fl(b_logp), fl(adv), fl(ret), fl(b_c)
         adv_n = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
         warm = it < args.critic_warmup_iters
         clipfracs, kl_stop = [], False
@@ -452,7 +493,8 @@ def main():
                 j = perm[i0:i0 + mb]
                 loss = torch.zeros((), device=dev)
                 if not warm:
-                    mean, pl = agent.mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j], f_tgt[j])
+                    mean, pl = agent.mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j], f_tgt[j],
+                                          c=f_c[j] if args.agent == "pick" else None)
                     logratio = agent.dist(mean).log_prob(f_a[j]).sum(1) - f_lp[j]
                     ratio = logratio.exp()
                     with torch.no_grad():
@@ -530,7 +572,7 @@ def main():
         conds = ("clean",)
     else:
         splits = ("train", "val", "test", "test_shift") + (("test_bg",) if "test_bg" in data else ())
-        full = ("test", "test_bg") if args.agent == "icl" else ("train", "test", "test_shift")
+        full = ("test", "test_bg") if args.agent in ("icl", "pick") else ("train", "test", "test_shift")
         res = evaluate(agent, E, data, args.final_eval_n, True, splits, full_splits=full)
         conds = ("clean", "noisy")
     run.save_json("results.json", dict(name=args.name, task="clutter", cue="objimg", agent=args.agent, K=args.K,
