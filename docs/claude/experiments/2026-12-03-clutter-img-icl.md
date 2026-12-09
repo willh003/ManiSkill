@@ -207,3 +207,5 @@ At each attempt start a selector (resnet18 cue encoder + TFEnc over attempt toke
 - Init: encoders / TFEnc / head (probe) / critic from distill v2 `clutter-img-distill-mix-r18-s{s}`; motor + logstd from index motor `clutter-idx-k1-g97-nobonus-s{s}`. Default reward, 100M, same args as `clutter-img-distill-mix-ppo-r18-s{s}`.
 - Local smoke (64k steps): val clean .98, val noisy .77→.83.
 - Runs: `clutter-img-pick-distill-mix-r18-s{0,1}` (Tillicum 600660→600661, 600662→600663; run dirs in /gpfs/scrubbed).
+  - Both crashed at ~29M (2026-12-09 ~04:00: /gpfs full, checkpoint / tensorboard write failed); resumed from last.pt (iter 546) as 602457→602458, 602459→602460.
+  - In-training eval at 25M (n=512, deterministic), seed 0 / seed 1, attempt 1→4: test_bg clean .78/.92/.96/.96 and .72/.91/.96/.96; val noisy .85→.97 both; test_bg noisy .70→.94 both. Already above the no-bottleneck end-to-end PPO (.78→.82 at 100M) and the selector (.70→.94). Plot: logs/plots/clutter_pick_bottleneck_25M_test_bg_clean.png.
