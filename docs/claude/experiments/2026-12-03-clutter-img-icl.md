@@ -192,3 +192,18 @@ At each attempt start a selector (resnet18 cue encoder + TFEnc over attempt toke
   - **Conclusion:** the selector's attempt-1 edge over clean Markov RL comes from noise training (Markov .21 → .56) plus the supervised pick and the better motor (.56 → .68). History adds the climb .68 → .94.
   - Plot: `logs/runs/clutter-select-newmotor-s0/perf_k_test_bg_clean_controls.png`.
 
+
+## Knows-but-doesn't-act: counterfactual-history test (`cf_history_clutter.py`, commit 519298c)
+- Motivation: the detached probe on the end-to-end PPO policies reads the target at .93 by attempt 4 on test_bg clean (selector .96), but success stays .79–.86.
+- Test: uninformative cue (alpha=1, pure noise), fabricated history at the start of one attempt, 1024 envs, deterministic. Conditions: succ1 (attempt 1 lifted X, success), fail1 (lifted X, failed), fail3 (three failed lifts; 2 objects remain). Output: logs/runs/cf-history/*.json; full log in this section's numbers.
+- Results (lift a consistent object / lift a ruled-out object / no lift; probe argmax consistent):
+  - Selector + index motor: succ1 .98/.00/.02; fail1 .98/.00/.02; fail3 .94/.03/.02 (pick consistent .97).
+  - End-to-end PPO (4 runs, ranges): succ1 .13–.20 / .33–.67 / .13–.54 (probe .64–.95); fail1 .21–.43 / ~0 / .57–.78; fail3 .10–.24 / .05–.12 / .70–.81 (probe .58–.92).
+  - Distill v2 (before PPO) s0: mostly no lift (.75–.82) in every condition.
+- Conclusion: the end-to-end policies' features usually encode the belief implied by the history, but the motor does not act on it: told "X succeeded" they lift X only 13–20% of the time, and after three failures they mostly do nothing. Confirms the belief-to-action gap; not a reward problem.
+
+## Belief bottleneck end to end (`ppo_clutter.py --agent pick`, commit 2735b0b)
+- Architecture: pick head (resnet18 cue + TFEnc history + k/K, = the probe MLP) -> logits; at each attempt start c ~ softmax (eval: argmax), held for the attempt; motor = index-motor architecture on onehot(c) + p - sg(p) (straight-through, so PPO gradients reach the head and encoders); head also trained by CE on the true target (probe_aux 1, non-detached).
+- Init: encoders / TFEnc / head (probe) / critic from distill v2 `clutter-img-distill-mix-r18-s{s}`; motor + logstd from index motor `clutter-idx-k1-g97-nobonus-s{s}`. Default reward, 100M, same args as `clutter-img-distill-mix-ppo-r18-s{s}`.
+- Local smoke (64k steps): val clean .98, val noisy .77→.83.
+- Runs: `clutter-img-pick-distill-mix-r18-s{0,1}` (Tillicum 600660→600661, 600662→600663; run dirs in /gpfs/scrubbed).
