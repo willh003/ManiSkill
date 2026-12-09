@@ -17,6 +17,14 @@ early successes. p decays linearly from --expert_p to --expert_p_end over the fi
 the last part is pure student (on-policy critic for PPO).
 The critic is also regressed onto GAE returns (ppo_clutter reward), on STUDENT-acted steps only, so the PPO fine-tune starts with a
 fitted critic; the detached target probe is trained for diagnostics.
+--agent latent (multiple-choice distillation, no index / belief target for the student): the student is the
+ppo_clutter 'latent' agent (pi_hi(z | cue, history, k) over --n_codes codes, held per attempt; motor(obs, t, onehot(z))).
+Motor loss = relaxed winner-take-all: per step, the code whose motor mean is closest to the teacher action gets the MSE
+(+ --wta_relax x the mean MSE of all codes, so no code dies), so codes specialise to distinct teacher behaviours (reaches to
+different objects) instead of averaging them. pi_hi is trained by cross-entropy (weight --hi_ce) onto the code that best
+matched the teacher over the attempt so far (running sum of per-step errors, reset at attempt start), weighted by t/T_att
+(late steps of an attempt are more informative); i.e. the only signal is the privileged teacher's actions, as for --agent icl.
+The critic sees onehot(z) (as in ppo_clutter latent). PPO: ppo_clutter.py --agent latent --init_from <this>/final.pt.
 Outputs: logs/runs/<name>/ (metrics.jsonl, train.log via stdout, checkpoints/{last,final}.pt); resumes from last.pt.
 """
 import argparse
@@ -54,6 +62,10 @@ def parse():
     p.add_argument("--expert_p_end", type=float, default=0.0)
     p.add_argument("--expert_decay", type=float, default=0.67, help="fraction of training over which p decays to p_end")
     p.add_argument("--cue_input", default="resnet18")
+    p.add_argument("--agent", choices=["icl", "latent"], default="icl")
+    p.add_argument("--n_codes", type=int, default=8)
+    p.add_argument("--wta_relax", type=float, default=0.02, help="latent: weight of the all-codes MSE in the WTA loss")
+    p.add_argument("--hi_ce", type=float, default=1.0, help="latent: weight of pi_hi's CE onto the best-matching code")
     p.add_argument("--init_from", required=False, default=None, help="student warm start (Markov image policy)")
     p.add_argument("--teacher", required=True, help="frozen Markov policy checkpoint that sees the true goal")
     p.add_argument("--eval_every", type=int, default=50)
@@ -64,7 +76,6 @@ def parse():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--name", default=None)
     a = p.parse_args()
-    a.agent = "icl"
     a.name = a.name or f"clutter-img-distill-s{a.seed}"
     return a
 
@@ -86,7 +97,11 @@ def main():
         data["test_bg"] = (torch.from_numpy(np.concatenate([d["x_bg_noise"], d["x_bg_stripes"]])).to(dev),
                            torch.from_numpy(np.concatenate([d["y_bg_noise"], d["y_bg_stripes"]])).long().to(dev))
 
-    agent = ClutterAgent("icl", E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, cue_input=args.cue_input).to(dev)
+    agent = ClutterAgent(args.agent, E.obs_dim, E.priv_dim, E.act_dim, E.N, E.TD, args.K, cue_input=args.cue_input,
+                         n_codes=args.n_codes).to(dev)
+    agent.E = E
+    agent.stochastic_pick = True  # rollouts: z ~ pi_hi (evaluate() switches to argmax)
+    lat = args.agent == "latent"
     if args.init_from:
         load_init(agent, args.init_from, dev)
     tk = torch.load(args.teacher, map_location=dev)
@@ -128,6 +143,8 @@ def main():
     b_obs, b_priv, b_cue = z(E.obs_dim), z(E.priv_dim), z(*CUE_SHAPE, dt=torch.float16)
     b_tok, b_k, b_t, b_tgt, b_alpha = z(K, E.TD), z(dt=torch.long), z(), z(dt=torch.long), z()
     b_ta, b_r, b_done, b_v, b_st = z(E.act_dim), z(), z(), z(), z()  # b_st: 1 if the student acted
+    b_c, b_zs = z(dt=torch.long), z(dt=torch.long)  # latent: drawn code; best-matching code over the attempt so far
+    cum = torch.zeros(n, max(1, args.n_codes), device=dev)
 
     AN = AttemptNoise(n, K, CUE_SHAPE, dev)  # lam = 0: one noise level a ~ U(0, alpha_max) shared by all K attempts
 
@@ -164,6 +181,11 @@ def main():
                 tmean, _ = teacher.mean(E.obs, E.t_frac(), AN.x0, E.tok, E.k, E.target)  # clean cue / true target
                 b_ta[s] = tmean
                 mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k)
+                if lat:
+                    b_c[s] = agent.c
+                    err = ((agent.motor_all(E.obs, E.t_frac()) - tmean[:, None]) ** 2).mean(-1)
+                    cum = torch.where((E.t == 0)[:, None], torch.zeros_like(cum), cum) + err
+                    b_zs[s] = cum.argmin(1)
                 a = mean if args.rollout_mean else agent.dist(mean).sample()
                 ex = expert.gather(1, E.k.clamp(max=K - 1)[:, None]).squeeze(1)
                 a = torch.where(ex[:, None], tmean, a)
@@ -200,19 +222,33 @@ def main():
         B = T * n
         mb = B // args.num_minibatches
         fl = lambda x: x.reshape(B, *x.shape[2:])  # noqa: E731
-        f_obs, f_priv, f_cue, f_tok, f_k, f_t, f_tgt, f_ta, f_ret, f_al, f_st = (
-            fl(x) for x in (b_obs, b_priv, b_cue, b_tok, b_k, b_t, b_tgt, b_ta, ret, b_alpha, b_st))
+        f_obs, f_priv, f_cue, f_tok, f_k, f_t, f_tgt, f_ta, f_ret, f_al, f_st, f_c, f_zs = (
+            fl(x) for x in (b_obs, b_priv, b_cue, b_tok, b_k, b_t, b_tgt, b_ta, ret, b_alpha, b_st, b_c, b_zs))
+        hi_ce = hi_acc = torch.zeros((), device=dev)
+        code_use = torch.zeros(max(1, args.n_codes), device=dev)
         se_k = torch.zeros(K, device=dev)  # per-attempt imitation MSE (and for high-noise cues, a > .7)
         se_hk, cnt_k, cnt_hk = (torch.zeros(K, device=dev) for _ in range(3))
         for ep in range(args.update_epochs):
             perm = torch.randperm(B, device=dev)
             for i0 in range(0, B, mb):
                 j = perm[i0:i0 + mb]
-                mean, pl = agent.mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j])
-                se = ((mean - f_ta[j]) ** 2).mean(1)
-                bc = se.mean()
+                mean, pl = agent.mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j], c=f_c[j] if lat else None)
+                if lat:
+                    err = ((agent.motor_all(f_obs[j], f_t[j]) - f_ta[j][:, None]) ** 2).mean(-1)  # (B, M)
+                    win = err.detach().argmin(1)
+                    se = err.gather(1, win[:, None]).squeeze(1)
+                    bc = se.mean() + args.wta_relax * err.mean()
+                    w = f_t[j]
+                    hi_ce = (F.cross_entropy(agent.hi_lg, f_zs[j], reduction="none") * w).sum() / w.sum().clamp(min=1e-6)
+                    with torch.no_grad():
+                        hi_acc = (agent.hi_lg.argmax(-1) == f_zs[j]).float().mean()
+                        code_use += torch.bincount(win, minlength=args.n_codes).float()
+                    bc = bc + args.hi_ce * hi_ce
+                else:
+                    se = ((mean - f_ta[j]) ** 2).mean(1)
+                    bc = se.mean()
                 probe_ce = F.cross_entropy(pl, f_tgt[j])
-                v = agent.value(f_obs[j], f_priv[j], f_t[j], f_k[j].float() / K, f_tok[j])
+                v = agent.value(f_obs[j], f_priv[j], f_t[j], f_k[j].float() / K, f_tok[j], z=f_c[j] if lat else None)
                 v_loss = 0.5 * (f_st[j] * (v - f_ret[j]) ** 2).sum() / f_st[j].sum().clamp(min=1)  # student steps only
                 loss = bc + probe_ce + args.vf_coef * v_loss
                 opt.zero_grad(set_to_none=True)
@@ -241,6 +277,10 @@ def main():
             spk = (stats["s_succ_k"] / stats["s_ends_k"].clamp(min=1)).tolist()
             m.update({f"train_student_perf{k + 1}": v for k, v in enumerate(spk)})
             m["expert_p"] = p
+            if lat:
+                cu = code_use / code_use.sum().clamp(min=1)
+                m.update(hi_ce=float(hi_ce), hi_acc=float(hi_acc), code_use_entropy=float(-(cu * (cu + 1e-12).log()).sum()),
+                         **{f"code_use{i}": float(v) for i, v in enumerate(cu)})
             stats = zero_stats()
             if it1 % args.eval_every == 0 or it1 == n_iters:
                 ev = evaluate(agent, E, data, args.eval_n, False, args.eval_splits)
@@ -253,10 +293,12 @@ def main():
             run.log(gstep, m)
             evs = " ".join(f"{'/'.join(k.split('/')[1:3])}:{'/'.join(f'{m[k[:-1] + str(i)]:.2f}' for i in range(1, K + 1))}"
                            for k in m if k.startswith("eval/") and k.endswith("/perf1"))
+            codes_s = "/".join("%.2f" % m.get("code_use%d" % i, 0.0) for i in range(args.n_codes))
             print(f"it {it1}/{n_iters} step {gstep} sps {m['sps']:.0f} p {p:.2f} perf@k {'/'.join(f'{x:.2f}' for x in pk)} "
                   f"student perf@k {'/'.join(f'{x:.2f}' for x in spk)} "
                   f"mse@k {'/'.join(f'{x:.4f}' for x in mse_k)} mse_hi@k {'/'.join(f'{x:.4f}' for x in mse_hk)} "
-                  f"probe_ce {m['probe_ce']:.2f} v {m['v_loss']:.2f} gn {'/'.join(f'{g:.2f}' for g in gnorm)}"
+                  + (f"hi_ce {m['hi_ce']:.2f} hi_acc {m['hi_acc']:.2f} codes {codes_s} " if lat else "")
+                  + f"probe_ce {m['probe_ce']:.2f} v {m['v_loss']:.2f} gn {'/'.join(f'{g:.2f}' for g in gnorm)}"
                   + (" | " + evs if evs else ""), flush=True)
         if time.time() - t_ck > args.ckpt_minutes * 60:
             save("last.pt", it1)

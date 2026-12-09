@@ -63,10 +63,13 @@ def main():
     dev, N = E.dev, E.N
     if a.policy:
         agent = ClutterAgent(sa["agent"], E.obs_dim, E.priv_dim, E.act_dim, N, E.TD, sa["K"], cue_input=sa["cue_input"],
-                             resnet_res=sa.get("resnet_res", 64)).to(dev)
+                             resnet_res=sa.get("resnet_res", 64), n_codes=sa.get("n_codes", 8),
+                             intent_dim=sa.get("intent_dim", 0)).to(dev)
         agent.load_state_dict(sk["agent"])
+        agent.E = E  # pick / latent / intent agents act on attempt starts (E.t == 0)
         agent.eval()
-        agent.c = torch.full((a.n,), -1, device=dev)  # no explicit pick
+        if sa["agent"] not in ("pick", "latent"):
+            agent.c = torch.full((a.n,), -1, device=dev)  # no explicit pick
     else:
         mk = torch.load(a.motor, map_location=dev)
         motor = ClutterAgent("markov", E.obs_dim, E.priv_dim, E.act_dim, N, E.TD, mk["args"]["K"], cue_input="index").to(dev)

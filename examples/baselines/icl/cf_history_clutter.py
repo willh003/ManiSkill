@@ -47,7 +47,8 @@ def main():
         sk = torch.load(a.policy, map_location=dev)
         sa = sk["args"]
         agent = ClutterAgent(sa["agent"], E.obs_dim, E.priv_dim, E.act_dim, N, E.TD, sa["K"], cue_input=sa["cue_input"],
-                             resnet_res=sa.get("resnet_res", 64)).to(dev)
+                             resnet_res=sa.get("resnet_res", 64), n_codes=sa.get("n_codes", 8),
+                             intent_dim=sa.get("intent_dim", 0)).to(dev)
         agent.load_state_dict(sk["agent"])
         agent.E = E  # pick agents choose c at attempt starts from E.t
     else:
