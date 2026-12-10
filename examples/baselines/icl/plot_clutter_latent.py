@@ -41,11 +41,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="test_bg/clean")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--only", nargs="*", default=None,
+                    help="subset of run prefixes to plot (default: all arms)")
     a = ap.parse_args()
     out = a.out or os.path.join(ROOT, "../plots", f"clutter_latent_{a.split.replace('/', '_')}.png")
 
     fig, ax = plt.subplots(figsize=(6.4, 4.2))
     for label, prefix, seeds, color, ls in ARMS:
+        if a.only and prefix not in a.only:
+            continue
         ys = [y for y in (load(prefix, s, a.split) for s in seeds) if y is not None]
         if not ys:
             print("missing", prefix)
