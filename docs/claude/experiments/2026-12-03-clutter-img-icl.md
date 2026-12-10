@@ -236,3 +236,16 @@ Counterfactual-history test, α=1 (consistent / ruled out / no lift); JSON in lo
 - eps8: succ1 .13–.14/.44–.45/.41–.42, fail3 .18–.19/.09–.13/.69–.72. Same as plain end-to-end PPO: ε does not close the belief-to-action gap.
 
 Checkpoints copied locally to logs/runs/<run>/checkpoints/final.pt (pick, eps8, latent-distill).
+
+### 2026-12-10: latent-intention PPO, interim eval at 73.7M steps
+
+Snapshot `last.pt` of `clutter-img-latent-ppo-r18-s{0,1}` copied to logs/runs/<run>/checkpoints/snap.pt; evaluated locally with `--final_only` (results under `clutter-img-latent-ppo-r18-s*-snap74M`) and cf_history_clutter (`latent-ppo-r18-s*-74M-a*.json`). No index/target supervision anywhere in this pipeline (teacher motor actions only).
+
+Deterministic perf@k, seed mean:
+
+| split | latent (74M) | pick bottleneck (final) | ε / plain e2e (final) |
+|---|---|---|---|
+| test_bg clean | .82/.92/.96/.97 | .78/.92/.96/.97 | .82/.84/.84/.84 |
+| val noisy | .85/.92/.95/.98 | .86/.93/.97/.98 | .82/.85/.85/.85 |
+
+Counterfactual test α=1 (consistent / ruled out / no lift): succ1 .94–.95/.04–.05/.00–.01; fail3 .86–.96/.03–.13/.01. Matches the selector/bottleneck. The latent code is not the same as the probe's argmax (lift_eq_probe .3–.6 on empty/fail1), but its choices are consistent with the history, which is what matters.
