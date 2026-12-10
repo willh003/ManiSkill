@@ -249,3 +249,23 @@ Deterministic perf@k, seed mean:
 | val noisy | .85/.92/.95/.98 | .86/.93/.97/.98 | .82/.85/.85/.85 |
 
 Counterfactual test α=1 (consistent / ruled out / no lift): succ1 .94–.95/.04–.05/.00–.01; fail3 .86–.96/.03–.13/.01. Matches the selector/bottleneck. The latent code is not the same as the probe's argmax (lift_eq_probe .3–.6 on empty/fail1), but its choices are consistent with the history, which is what matters.
+
+### 2026-12-10: latent-intention PPO, final (100M)
+
+Final deterministic perf@k from the cluster `[final]` eval (results.json, copied locally with final.pt), seed mean:
+
+| method | test_bg clean | val noisy |
+|---|---|---|
+| **latent intention PPO** | **.83/.93/.97/.98** | **.88/.93/.96/.98** |
+| belief bottleneck (index-sup.) | .78/.92/.96/.97 | .86/.93/.97/.98 |
+| index selector (index-sup.) | .70/.84/.91/.94 | .86/.93/.96/.97 |
+| ε intent noise PPO | .82/.84/.84/.84 | .82/.85/.85/.85 |
+| plain end-to-end PPO | .78/.82/.82/.82 | .81/.84/.85/.85 |
+| Markov noisyft (1 seed) | .56 flat | .65 flat |
+| Bayes elimination oracle (w.r.t. Markov classifier) | .68/.79/.87/.94 | .84/.89/.94/.96 |
+
+Plots: logs/plots/clutter_latent_test_bg_clean.png, logs/plots/clutter_latent_val_noisy.png (examples/baselines/icl/plot_clutter_latent.py).
+
+Counterfactual test on final.pt (s0 / s1), α=1, consistent / ruled out / success: succ1 .93/.07/.93 and .89/.11/.89; fail3 .99/.01/.50 and .91/.08/.45 (.50 is optimal with 2 objects left). α=0.9: succ1 .99, fail3 .96–.98 consistent. The belief-to-action gap of plain end-to-end PPO (succ1 consistent .13–.20) is gone.
+
+Takeaway: a per-attempt discrete latent (8 codes, motor sees only the code) + multiple-choice distillation + attempt-level PG on the code reproduces selector-level search with no index/target labels. Caveat: the distillation teacher is the index-conditioned motor, so the teacher is privileged (shared by all end-to-end arms).
