@@ -219,3 +219,20 @@ Goal (user, 2026-12-09): make the end-to-end policy behave like the selector wit
   - `clutter-img-latent-distill-r18-s{0,1}` (602559→602560, 602565→602566) then `clutter-img-latent-ppo-r18-s{0,1}` (602561→602562, 602567→602568; 100M, default reward).
   - `clutter-img-distill-mix-ppo-eps8-r18-s{0,1}` (602563→602564, 602569→602570; 100M from distill v2, default reward; compare to clutter-img-distill-mix-ppo-r18).
 - Yardstick: perf@k on test_bg / val noisy, and the counterfactual-history test (succ1: lift X; fail3: lift a remaining object).
+
+### 2026-12-10: bottleneck + ε final results, counterfactual test
+
+Storage: /gpfs/scrubbed filled again (2026-12-09 ~18:00), killing pick s0/s1 (82M) and eps8 s1 (97M). Moved those run dirs, the latent-ppo dirs and logs/slurm to `/gpfs/projects/stf/wph52/` (500G user quota) and resumed. Latent PPO hit the 8h limit at 73M (sps ~1650); resumed with TIME=06:00:00.
+
+Final deterministic perf@k (seed mean of s0/s1):
+
+| run | test_bg clean | val noisy |
+|---|---|---|
+| pick bottleneck (`clutter-img-pick-distill-mix-r18-s*`) | .78/.92/.96/.97 | .86/.93/.97/.98 |
+| ε intent noise (`clutter-img-distill-mix-ppo-eps8-r18-s*`) | .82/.84/.84/.84 | .82/.85/.85/.85 |
+
+Counterfactual-history test, α=1 (consistent / ruled out / no lift); JSON in logs/runs/cf-history/:
+- pick: succ1 .99/.00/.01, fail3 .96/.03/.00 (same as the selector).
+- eps8: succ1 .13–.14/.44–.45/.41–.42, fail3 .18–.19/.09–.13/.69–.72. Same as plain end-to-end PPO: ε does not close the belief-to-action gap.
+
+Checkpoints copied locally to logs/runs/<run>/checkpoints/final.pt (pick, eps8, latent-distill).
