@@ -13,7 +13,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "../../../logs/runs")
 
 # (label, run prefix, seeds, color, linestyle)
 ARMS = [
-    ("Latent intention PPO (ours, no index labels)", "clutter-img-latent-ppo-r18", (0, 1), "#124690", "-"),
+    ("Latent intention PPO (ours)", "clutter-img-latent-ppo-r18", (0, 1), "#124690", "-"),
     ("End-to-end PPO", "clutter-img-distill-mix-ppo-r18", (0, 1), "#888888", "-"),
     ("Markov (no memory)", "clutter-markov-r18-noisyft", (0,), "#BBBBBB", "--"),
     ("ε intent noise PPO", "clutter-img-distill-mix-ppo-eps8-r18", (0, 1), "#B84A0A", "-"),
