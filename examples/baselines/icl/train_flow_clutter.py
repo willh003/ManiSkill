@@ -85,6 +85,7 @@ def main():
     p.add_argument("--lolip_N", type=int, default=500)
     p.add_argument("--lolip_T", type=float, default=50.0)
     p.add_argument("--ema", type=float, default=0.999)
+    p.add_argument("--clip", type=float, default=1.0, help="grad-norm clip")
     p.add_argument("--val_every", type=int, default=1000)
     p.add_argument("--rollout_every", type=int, default=20000)
     p.add_argument("--rollout_envs", type=int, default=2048)
@@ -125,7 +126,7 @@ def main():
         loss = cfm + a.lolip_w * pen
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        gn = torch.nn.utils.clip_grad_norm_(flow.parameters(), 1.0)
+        gn = torch.nn.utils.clip_grad_norm_(flow.parameters(), a.clip)
         opt.step()
         sched.step()
         with torch.no_grad():
