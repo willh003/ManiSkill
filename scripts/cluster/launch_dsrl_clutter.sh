@@ -2,7 +2,7 @@
 # Launch the DSRL clutter PPO runs on Tillicum (examples/baselines/icl/dsrl_clutter.py), 3 chained 8h jobs per run
 # (each resumes from last.pt). Flows (local logs/runs/<flow>/checkpoints/final.pt) are copied to the cluster first.
 # /gpfs/projects/weirdlab is full: run dirs live in /gpfs/projects/stf/wph52/ManiSkill-runs, symlinked into logs/runs.
-# Usage: scripts/cluster/launch_dsrl_clutter.sh <flow tag: lolip|nolip> <seed> [variants...]  (default: hist-corrupt hist markov)
+# Usage: scripts/cluster/launch_dsrl_clutter.sh <flow tag: lolip|nolip> <seed> [variants...]  (default: hist-corrupt hist markov; also markov-corrupt)
 set -e
 export CLUSTER=tillicum
 source "$(dirname "$0")/config.sh"
@@ -18,6 +18,7 @@ for v in $variants; do
     hist-corrupt) fl="--hist --train_noise";;
     hist) fl="--hist --no-train_noise";;
     markov) fl="--no-hist --no-train_noise";;
+    markov-corrupt) fl="--no-hist --train_noise";;
   esac
   name=dsrl-$([ "$tag" = lolip ] || echo "nolip-")$v-s$s
   ssh "$REMOTE_HOST" "mkdir -p $STF/$name && cd $REMOTE_DIR/logs/runs && { [ -e $name ] || ln -s $STF/$name $name; }"

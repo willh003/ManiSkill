@@ -8,7 +8,7 @@ Learned: only the noise policy pi(w | ...), w in R^{H x A}; the executed chunk i
              (token = [lifted-object one-hot | timeout | success], as ppo_clutter)
   --train_noise   corrupt(s): cue noise alpha ~ U(0, 1) per meta-episode, shared by all attempts (else clean cues).
 Variants (user spec): dsrl-hist-corrupt = --hist --train_noise; dsrl-hist = --hist --no-train_noise;
-dsrl-markov = --no-hist --no-train_noise.
+dsrl-markov = --no-hist --no-train_noise; ablation dsrl-markov-corrupt = --no-hist --train_noise.
 pi(w) is Gaussian; its mean layer starts ~0 and logstd at 0, so at init it reproduces the base flow (w ~ N(0, I)).
 Chunks: a decision is taken when the previous chunk (H steps) is used up, when an attempt (re)starts (t = 0), and at
 the start of every rollout (so the bootstrap state is a decision state). PPO is over decisions (SMDP): the reward
