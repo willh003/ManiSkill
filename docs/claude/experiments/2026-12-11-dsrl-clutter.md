@@ -58,7 +58,11 @@ Flow checkpoints:
 - **Runs.** Tillicum, 3 chained 8h jobs each, via `scripts/cluster/launch_dsrl_clutter.sh`. Run dirs are in /gpfs/projects/stf/wph52/ManiSkill-runs.
   - s0 LoLip: `dsrl-hist-corrupt-s0` 617851→52→53, `dsrl-hist-s0` 617854→55→56, `dsrl-markov-s0` 617857→58→59.
   - s0 no-LoLip: `dsrl-nolip-hist-corrupt-s0` 617860→61→62, `dsrl-nolip-hist-s0` 617863→64→65, `dsrl-nolip-markov-s0` 617866→67→68.
-  - s1: after the s1 flows finish (see below).
+  - s1 LoLip: `dsrl-hist-corrupt-s1` 617885→86→87, `dsrl-hist-s1` 617888→89→90, `dsrl-markov-s1` 617891→92→93.
+  - s1 no-LoLip: `dsrl-nolip-hist-corrupt-s1` 617894→95→96, `dsrl-nolip-hist-s1` 617897→98→99, `dsrl-nolip-markov-s1` 617900→01→02.
+- **Seed-1 flows.** They reproduce seed 0: LoLip ×50 lift .155 with 1.6 distinct objects per start state (val CFM .20); no LoLip lift .94 with 4.6 (val CFM .086).
+- **Throughput.** About 5.2k sps on a MIG slice, so 100M takes ≈5.5h and fits in the first 8h job; the chained jobs exit immediately.
+- **Perf at init.** perf1 is ≈.02 for the LoLip flow and ≈.19 for the no-LoLip flow (≈ lift/5).
 
 ## Results
 (pending)
