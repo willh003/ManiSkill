@@ -78,3 +78,17 @@ Flow checkpoints:
 - **Variants 2 and 3 are near-flat.** History without corruption ≈ Markov, as the user expected.
 - **The LoLip-50 runs are not learning** (base ceiling ≈ .2).
 - **Throughput.** About 3.8k sps with 12 jobs sharing the MIG node, so 100M ≈ 7.3h. The chained resume job covers the final eval if the first 8h job runs out.
+
+### Interim, ~55M steps (seed mean, perf@1 → perf@4)
+Curves: `logs/plots/dsrl_clutter_curves.png` (`plot_dsrl_curves.py --root logs/dsrl_metrics`; metrics.jsonl synced into `logs/dsrl_metrics/`).
+- **No-LoLip variant 1 is still rising.** val noisy ≈ .75 → .94, test_bg clean ≈ .69 → .91.
+- **Variants 2 and 3 plateaued by ~15M.** val noisy ≈ .5 and test_bg ≈ .35–.45, flat across attempts.
+- **LoLip-50:** markov and hist are slowly learning (≈ .35–.39 on train and val clean, still rising); hist-corrupt is stuck at ≈ .05.
+
+### Added ablation: Markov + corrupt, π(w | corrupt(s)) (user request, 2026-12-11)
+- `--no-hist --train_noise`, no-LoLip flow only (the LoLip-50 hist-corrupt run is stuck, so a LoLip version would be uninformative).
+- Launched about 3.9h after the others; it shares node g024 with them. Launcher variant: `markov-corrupt`.
+  - `dsrl-nolip-markov-corrupt-s0` 619271→72→73.
+  - `dsrl-nolip-markov-corrupt-s1` 619274→75→76.
+- In plots it is brown (#894C12).
+- **Question it answers:** does the variant-1 gain come from using the history, or only from training on corrupted cues (cue robustness)? Its perf@k should be flat across attempts; compare its perf@1 with variant 1's.

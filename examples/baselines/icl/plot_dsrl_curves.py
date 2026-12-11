@@ -16,6 +16,7 @@ ARMS = [  # (label, run prefix, color, linestyle)
     ("π(w|corrupt(s),h)", "dsrl-nolip-hist-corrupt", "#124690", "-"),
     ("π(w|s,h)", "dsrl-nolip-hist", "#B84A0A", "-"),
     ("Markov π(w|s)", "dsrl-nolip-markov", "#888888", "-"),
+    ("Markov π(w|corrupt(s))", "dsrl-nolip-markov-corrupt", "#894C12", "-"),
     ("π(w|corrupt(s),h), LoLip-50", "dsrl-hist-corrupt", "#124690", "--"),
     ("π(w|s,h), LoLip-50", "dsrl-hist", "#B84A0A", "--"),
     ("Markov π(w|s), LoLip-50", "dsrl-markov", "#888888", "--"),
