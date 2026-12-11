@@ -205,6 +205,9 @@ def main():
         opt.load_state_dict(ck["opt"])
         it0, gstep = ck["iter"], ck["gstep"]
         print(f"resumed from {ck_last} at iter {it0}")
+        if it0 >= n_iters and os.path.exists(os.path.join(run.path, "results.json")) and not args.final_only:
+            print("already finished (final.pt + results.json); nothing to do")
+            return
     if args.final_only:
         ck = torch.load(run.ckpt("final.pt") if os.path.exists(run.ckpt("final.pt")) else ck_last, map_location=dev,
                         weights_only=False)
