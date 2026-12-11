@@ -1,0 +1,64 @@
+# DSRL on image-cue clutter (2026-12-11)
+
+Tracker experiment: `dsrl-clutter`. Code: `implementations/icl-search-maniskill.md`, section "DSRL clutter".
+
+## Question
+The latent-intention result (a discrete z steering a cue-blind motor) suggests steering a low-level policy is the right structure for in-context search. DSRL does this without codes: pretrain a multimodal flow policy π(a|s) on oracle grasps of every object, then train only the noise policy π(w|·) with PPO. User spec, 3 variants:
+1. **dsrl-hist-corrupt:** π(w | corrupt(s), h). Cue noise α~U(0,1) per meta-episode; history of attempt-feedback tokens.
+2. **dsrl-hist:** π(w | s, h), clean cues. Expected ≈ Markov, since the state tells you everything.
+3. **dsrl-markov:** π(w | s), clean cues.
+
+Settings: K=4 forced attempts, deterministic perf@k eval (val / test / test_shift / test_bg × clean / noisy, α sweep on test and test_bg).
+
+## Step 1: oracle demos (`collect_flow_demos_clutter.py`)
+- **Oracle.** Index motor `clutter-idx-k1-g97-nobonus-s{s}`.
+- **Episodes.** K=1 episodes with a uniform random target. Executed with mean + 0.5σ noise and labelled with the mean action. Only successes kept.
+- **Size.** 40k episodes per seed:
+  - s0: 944k steps, oracle success .969;
+  - s1: 979k steps.
+- **Shape.** Mean episode length is 24 steps. Labels are chunks of 4 actions.
+- **Saturation.** 36% of action entries are at ±1.
+- **Files.** `logs/data/flow_demos_clutter_s{s}.npz`, split 90/10 by episode.
+
+## Step 2: flow pretraining (`train_flow_clutter.py`) — LoLip at weight 50 breaks the flow
+- **Flow input.** Observation and t only: no cue, no index.
+- **Model.** Residual MLP, 512 wide × 4 blocks. Rectified-flow CFM; sampling is 10 deterministic Euler steps from w.
+- **Penalty.** The user's LoLip penalty (N=500, T=50).
+- **Rollout eval.** K=1 episodes from 2048 envs, w ~ N(0,I) per chunk. Seed 0:
+
+| flow | iters | lift rate | distinct objects per start state (of 5, 16 draws) | val CFM |
+|---|---|---|---|---|
+| LoLip ×50 (spec), clip 1 | 60k | .14–.21 (whole run) | 1.5–2.0 | .145 at 8k, then rises to .23; grad norm 100s |
+| LoLip ×50, clip 100 | 20k | .17–.21 | 1.9–2.3 | .17 |
+| LoLip ×5 | 20k | .62 | 3.6 | .096 |
+| LoLip ×1 | 20k | .67 | 3.9 | .095 |
+| no LoLip | 20k | .65 | 3.9 | .094 |
+| **no LoLip** | **60k** | **.96** (uniform over objects) | **4.6** | .082 |
+
+- **Weights 1 and 5 do not bind.** The LoLip violating fraction stays at ~23%, the same as with no penalty.
+- **Weight 50 binds** (violation ~10–15%) but stops imitation. The flow would have to contract strongly onto the saturated, near-deterministic action modes, which is what LoLip forbids.
+
+Steering diagnostic (`scratchpad diag_flow.py`, 1024 envs, random target):
+- **Oracle steering:** per chunk, pick the best of 16 w's by distance to the index oracle's first action.
+- **LoLip ×50 flow:** steered success .20, w=0 lift .13–.16.
+- **No-LoLip 60k flow:** steered success **.88**.
+  - Lift is .94 whether w is fresh per chunk, fixed per episode, or 0; random-target success is ≈ .2.
+- **Conclusion:** the no-LoLip flow is steerable enough for DSRL, while LoLip ×50 caps it near .2.
+- **Decision (user):** run the 3 variants on both flows.
+
+Flow checkpoints:
+- `logs/runs/dsrl-flow-clutter-s{0,1}`: LoLip ×50, 60k (spec).
+- `logs/runs/dsrl-flow-nolip-clutter-s{0,1}`: 60k. s0 was renamed from `dsrl-flow-abl-nolip60k`.
+- Ablations: `logs/runs/dsrl-flow-abl-*`.
+
+## Step 3: DSRL PPO (`dsrl_clutter.py`)
+- **Init.** The w-policy mean starts ≈0 and logstd 0, so it starts as the base flow. The resnet18 cue encoder comes from `clutter-img-sanity-resnet18-s{s}`.
+- **Optimisation.** SMDP PPO over chunk decisions, 100M env steps, lr 1e-4.
+- **Smoke test (local, LoLip flow, 128k steps).** It runs end to end; perf at init is ≈ .02–.04 (= lift/5).
+- **Runs.** Tillicum, 3 chained 8h jobs each, via `scripts/cluster/launch_dsrl_clutter.sh`. Run dirs are in /gpfs/projects/stf/wph52/ManiSkill-runs.
+  - s0 LoLip: `dsrl-hist-corrupt-s0` 617851→52→53, `dsrl-hist-s0` 617854→55→56, `dsrl-markov-s0` 617857→58→59.
+  - s0 no-LoLip: `dsrl-nolip-hist-corrupt-s0` 617860→61→62, `dsrl-nolip-hist-s0` 617863→64→65, `dsrl-nolip-markov-s0` 617866→67→68.
+  - s1: after the s1 flows finish (see below).
+
+## Results
+(pending)

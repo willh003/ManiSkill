@@ -164,3 +164,24 @@ The cue is a rendered image of the target object itself, which replaces the FMNI
   - Episodes are forced to K attempts, and evaluation uses the deterministic mean action.
   - The `ppo_icl --cue objimg` goal-head path (frozen motor) is superseded for this task.
 - **Final eval.** Splits train / val / test / test_shift. The full α sweep runs on train, test and test_shift.
+
+## DSRL clutter (2026-12-11)
+Steer a frozen multimodal flow policy through its initial noise (DSRL). Experiment: `experiments/2026-12-11-dsrl-clutter.md`.
+
+- **`collect_flow_demos_clutter.py`:** index-oracle demos, uniform random target per K=1 episode, DART noise, mean-action labels, chunk-H labels → `logs/data/flow_demos_clutter_s{s}.npz`.
+- **`flow_policy.py`:** the flow and the LoLip penalty.
+  - `FlowPolicy`: velocity MLP v(x, s, [norm obs, t/T_att]) over (H, A) chunks.
+  - `sample(obs, t, w)`: deterministic Euler from w.
+  - `lolip_penalty`: user spec, `torch.autograd.functional.jvp`.
+  - `load_flow`: loads the EMA weights.
+- **`train_flow_clutter.py`:** CFM + `--lolip_w` × LoLip, plus a rollout eval:
+  - lift rate, lift distribution, steerability (distinct objects over 16 w per start state);
+  - `ChunkRunner`, which re-queries a chunk when it is used up or at an attempt start.
+- **`dsrl_clutter.py`:** PPO on w ∈ R^{H·A}.
+  - Policy input: [flow.cond(obs, t), resnet18(cue), (TFEnc(tokens), k/K if `--hist`)].
+  - w is clipped to ±`--noise_max` before the flow.
+  - Decisions are taken when a chunk is used up, at attempt start, and at rollout start.
+  - GAE is SMDP: discounted reward sums between decisions, bootstrap γ^τ (`smdp_gae`, hand-checked).
+  - The agent's `mean()` returns this step's env action, so `ppo_clutter.evaluate` / `rollout_eval` are reused unchanged (same results.json format).
+  - Variants: `--hist/--no-hist`, `--train_noise/--no-train_noise` (α~U(0,1)).
+- **Launch:** `scripts/cluster/launch_dsrl_clutter.sh <lolip|nolip> <seed>` (Tillicum, 3 chained 8h jobs, run dirs on /gpfs/projects/stf).
