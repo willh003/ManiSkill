@@ -65,4 +65,16 @@ Flow checkpoints:
 - **Perf at init.** perf1 is ≈.02 for the LoLip flow and ≈.19 for the no-LoLip flow (≈ lift/5).
 
 ## Results
-(pending)
+### Interim, 10M steps (in-training eval, n=512, deterministic perf@1 → perf@4)
+
+| run | val clean | val noisy | test_bg clean |
+|---|---|---|---|
+| no-LoLip hist-corrupt s0 | .55 → .74 | .46 → .70 | .42 → .65 |
+| no-LoLip hist s0 | .83 → .92 | .46 → .51 | .31 → .34 |
+| no-LoLip markov s0 / s1 | .90 → .92 / .88 → .91 | .44 → .45 / .45 → .46 | .30 → .29 / .49 → .50 |
+| LoLip-50, all 6 runs | .03–.06 | .03–.06 | .03–.05 |
+
+- **Variant 1 (corrupt cue + history) searches already.** On noisy and test_bg cues its perf rises by ~.24 from attempt 1 to attempt 4.
+- **Variants 2 and 3 are near-flat.** History without corruption ≈ Markov, as the user expected.
+- **The LoLip-50 runs are not learning** (base ceiling ≈ .2).
+- **Throughput.** About 3.8k sps with 12 jobs sharing the MIG node, so 100M ≈ 7.3h. The chained resume job covers the final eval if the first 8h job runs out.
