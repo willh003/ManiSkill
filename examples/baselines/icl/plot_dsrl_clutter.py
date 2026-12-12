@@ -51,7 +51,7 @@ def main():
         for s in ("top", "right"):
             ax.spines[s].set_visible(False)
     axs[0][0].legend(fontsize=7.5, loc="lower right", frameon=False)
-    fig.suptitle("PickClutterYCBSearch DSRL (no-LoLip flow, 100M): perf@k, deterministic; line = mean of 2 seeds, band = seed range")
+    fig.suptitle("DSRL clutter (no-LoLip flow, 100M): perf@k\nline = mean of 2 seeds, band = seed min–max", fontsize=11)
     fig.tight_layout()
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
     fig.savefig(a.out, dpi=150)
