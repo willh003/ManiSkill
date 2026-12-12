@@ -90,9 +90,38 @@ Curves: `logs/plots/dsrl_clutter_curves.png` (`plot_dsrl_curves.py --root logs/d
 - Launched about 3.9h after the others; it shares node g024 with them. Launcher variant: `markov-corrupt`.
   - `dsrl-nolip-markov-corrupt-s0` 619271→72→73.
   - `dsrl-nolip-markov-corrupt-s1` 619274→75→76.
-- In plots it is brown (#894C12).
+- In plots it is plum (#892B5D).
 - **Question it answers:** does the variant-1 gain come from using the history, or only from training on corrupted cues (cue robustness)? Its perf@k should be flat across attempts; compare its perf@1 with variant 1's.
 
 ### LoLip-50 runs cancelled (user, 2026-12-11 ~16:30 PST)
 - All 6 LoLip-50 DSRL runs (`dsrl-{hist-corrupt,hist,markov}-s{0,1}`) and their resume jobs were cancelled at ~55–60M steps. Their last.pt and metrics remain in the stf run dirs.
 - The main plot is now `plot_dsrl_curves.py`: val/clean and test_bg/clean, perf@1 (dotted) vs perf@4 (solid), no-LoLip flow only.
+
+## Final results (100M steps, no-LoLip flow, final eval n=2048 per split, deterministic, seed mean of s0/s1)
+Plots: `logs/plots/dsrl_clutter_curves.png` (`plot_dsrl_curves.py`, val/test_bg clean over training) and `logs/plots/dsrl_clutter_alpha.png` (`plot_dsrl_alpha.py`, perf@1/perf@4 vs test-time α on test_bg and test). Checkpoints: `logs/runs/dsrl-nolip-{hist-corrupt,markov-corrupt,hist,markov}-s{0,1}/checkpoints/final.pt`.
+
+perf@1 → perf@4:
+
+| variant | val clean | test clean | test_shift clean | test_bg clean | val noisy | test_bg noisy |
+|---|---|---|---|---|---|---|
+| **π(w\|corrupt(s),h)** | .97→.98 | .97→.98 | .88→**.96** | .77→**.94** | .79→**.95** | .63→**.91** |
+| Markov π(w\|corrupt(s)) (ablation) | .97→.98 | .98→.99 | .88→.88 | .77→.78 | .82→.83 | .65→.66 |
+| π(w\|s,h) | .97→.98 | .97→.98 | .86→.89 | .36→.39 | .53→.55 | .27→.28 |
+| Markov π(w\|s) | .98→.98 | .97→.98 | .82→.83 | .41→.42 | .55→.56 | .29→.30 |
+
+test_bg α sweep, perf@1 → perf@4:
+
+| variant | α=0 | .25 | .5 | .75 | .9 |
+|---|---|---|---|---|---|
+| π(w\|corrupt(s),h) | .77→.94 | .76→.95 | .73→.93 | .54→.92 | .30→.82 |
+| Markov π(w\|corrupt(s)) | .78→.78 | .78→.78 | .74→.75 | .57→.58 | .30→.30 |
+| π(w\|s,h) | .37→.39 | .33→.35 | .26→.28 | .22→.23 | .20→.22 |
+| Markov π(w\|s) | .41→.42 | .37→.37 | .29→.30 | .23→.23 | .20→.21 |
+
+**Takeaways**
+- **Corruption and history do separate jobs.**
+  - Training on corrupted cues gives robustness: attempt-1 success on test_bg clean rises from .4 to .77, whether or not the policy sees history (the two corrupt variants have the same perf@1).
+  - History gives search, but only together with corruption: +.17 from attempt 1 to attempt 4 on test_bg clean, and +.52 at α=.9.
+- **History without corruption is ignored.** π(w|s,h) ≈ Markov on every split, as the user predicted.
+- **DSRL works for search.** With the no-LoLip flow, only the latent noise is steered, and the history-conditioned noise policy reaches .94 / .91 on test_bg clean / noisy by attempt 4 (oracle .98).
+- **ASTEROID distillation was not needed:** recurrent PPO on the noise policy learned to use the history.

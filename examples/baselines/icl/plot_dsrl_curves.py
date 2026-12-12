@@ -2,7 +2,7 @@
 
 perf@1 (dotted) and perf@4 (solid) of the no-LoLip-flow variants on val and test_bg with clean cues
 (deterministic in-training evals). Blue = pi(w|corrupt(s),h), orange = pi(w|s,h), grey = Markov pi(w|s),
-brown = Markov pi(w|corrupt(s)).
+plum = Markov pi(w|corrupt(s)).
 Usage: python plot_dsrl_curves.py [--root logs/runs] [--out logs/plots/dsrl_clutter_curves.png]
 """
 import argparse
@@ -16,7 +16,7 @@ ARMS = [  # (label, run prefix, color, linestyle)
     ("π(w|corrupt(s),h)", "dsrl-nolip-hist-corrupt", "#124690", "-"),
     ("π(w|s,h)", "dsrl-nolip-hist", "#B84A0A", "-"),
     ("Markov π(w|s)", "dsrl-nolip-markov", "#888888", "-"),
-    ("Markov π(w|corrupt(s))", "dsrl-nolip-markov-corrupt", "#894C12", "-"),
+    ("Markov π(w|corrupt(s))", "dsrl-nolip-markov-corrupt", "#892B5D", "-"),
 ]
 PANELS = [("eval/val/clean", "val, clean cue"), ("eval/test_bg/clean", "test_bg, clean cue")]
 KS = [(1, ":", 1.4), (4, "-", 2.2)]  # (attempt k, linestyle, width)
