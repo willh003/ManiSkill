@@ -23,7 +23,7 @@ ORACLE = 0.98  # index motor given the true target (clutter-idx-k1-g97-nobonus, 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--splits", nargs="+", default=["val/clean", "test_bg/clean", "val/noisy", "test_bg/noisy"])
+    ap.add_argument("--splits", nargs="+", default=["val/clean", "test_bg/clean"])
     ap.add_argument("--seeds", nargs="+", type=int, default=[0, 1])
     ap.add_argument("--out", default=os.path.join(ROOT, "../plots", "dsrl_clutter.png"))
     a = ap.parse_args()

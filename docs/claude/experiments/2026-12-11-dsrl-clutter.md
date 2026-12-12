@@ -98,7 +98,7 @@ Curves: `logs/plots/dsrl_clutter_curves.png` (`plot_dsrl_curves.py --root logs/d
 - The main plot is now `plot_dsrl_curves.py`: val/clean and test_bg/clean, perf@1 (dotted) vs perf@4 (solid), no-LoLip flow only.
 
 ## Final results (100M steps, no-LoLip flow, final eval n=2048 per split, deterministic, seed mean of s0/s1)
-Plots: `logs/plots/dsrl_clutter.png` (`plot_dsrl_clutter.py`, perf@k vs k on val/test_bg clean+noisy), `logs/plots/dsrl_clutter_curves.png` (`plot_dsrl_curves.py`, val/test_bg clean over training) and `logs/plots/dsrl_clutter_alpha.png` (`plot_dsrl_alpha.py`, perf@1/perf@4 vs test-time α on test_bg and test). Checkpoints: `logs/runs/dsrl-nolip-{hist-corrupt,markov-corrupt,hist,markov}-s{0,1}/checkpoints/final.pt`.
+Plots: `logs/plots/dsrl_clutter.png` (`plot_dsrl_clutter.py`, perf@k vs k on val/test_bg clean), `logs/plots/dsrl_clutter_curves.png` (`plot_dsrl_curves.py`, val/test_bg clean over training) and `logs/plots/dsrl_clutter_alpha.png` (`plot_dsrl_alpha.py`, perf@1/perf@4 vs test-time α on test_bg and test). Checkpoints: `logs/runs/dsrl-nolip-{hist-corrupt,markov-corrupt,hist,markov}-s{0,1}/checkpoints/final.pt`.
 
 perf@1 → perf@4:
 
