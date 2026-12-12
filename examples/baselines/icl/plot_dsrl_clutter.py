@@ -38,6 +38,8 @@ def main():
             m = np.mean(ys, 0)
             ax.plot(np.arange(1, len(m) + 1), m, ls, color=color, lw=2.4 if color == "#124690" and ls == "-" else 1.6,
                     marker="o", ms=4, label=f"{label} (n={len(ys)})")
+            if len(ys) > 1:  # shaded = seed range (min..max); per-eval binomial SE is ~.01 at 2048 episodes
+                ax.fill_between(np.arange(1, len(m) + 1), np.min(ys, 0), np.max(ys, 0), color=color, alpha=0.15, lw=0)
             print(f"{label:45s} " + " ".join(f"{v:.3f}" for v in m))
         ax.axhline(ORACLE, color="#E97BA4", ls=":", lw=1.5, label="Index oracle (true target)")
         ax.set_xticks([1, 2, 3, 4])
@@ -49,7 +51,7 @@ def main():
         for s in ("top", "right"):
             ax.spines[s].set_visible(False)
     axs[0][0].legend(fontsize=7.5, loc="lower right", frameon=False)
-    fig.suptitle("PickClutterYCBSearch DSRL (no-LoLip flow, 100M): perf@k, deterministic, seed mean")
+    fig.suptitle("PickClutterYCBSearch DSRL (no-LoLip flow, 100M): perf@k, deterministic; line = mean of 2 seeds, band = seed range")
     fig.tight_layout()
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
     fig.savefig(a.out, dpi=150)
