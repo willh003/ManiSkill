@@ -95,4 +95,4 @@ Curves: `logs/plots/dsrl_clutter_curves.png` (`plot_dsrl_curves.py --root logs/d
 
 ### LoLip-50 runs cancelled (user, 2026-12-11 ~16:30 PST)
 - All 6 LoLip-50 DSRL runs (`dsrl-{hist-corrupt,hist,markov}-s{0,1}`) and their resume jobs were cancelled at ~55–60M steps. Their last.pt and metrics remain in the stf run dirs.
-- The main plot is now `plot_dsrl_curves.py`: val/noisy and test_bg/noisy, perf@1 (dotted) vs perf@4 (solid), no-LoLip flow only.
+- The main plot is now `plot_dsrl_curves.py`: val/clean and test_bg/clean, perf@1 (dotted) vs perf@4 (solid), no-LoLip flow only.
