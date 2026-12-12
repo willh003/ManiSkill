@@ -1,7 +1,7 @@
-"""perf@k (deterministic, seed mean) of the DSRL clutter variants (dsrl_clutter.py) vs the latent-intention PPO.
+"""perf@k (deterministic, seed mean) of the DSRL clutter variants (dsrl_clutter.py) (no-LoLip flow).
 
-Solid = no-LoLip flow, dashed = LoLip-50 flow (user spec). Blue = pi(w | corrupt(s), h), orange = pi(w | s, h),
-grey = Markov pi(w | s); green = latent-intention PPO reference; pink = index oracle (true target, ~.98).
+Blue = pi(w | corrupt(s), h), plum = Markov pi(w | corrupt(s)), orange = pi(w | s, h), grey = Markov pi(w | s);
+pink = index oracle (true target, ~.98).
 Usage: python plot_dsrl_clutter.py [--splits test_bg/clean val/noisy ...] [--out logs/plots/dsrl_clutter.png]
 """
 import argparse
@@ -12,22 +12,18 @@ import numpy as np
 
 from plot_clutter_latent import ROOT, load
 
-ARMS = [  # (label, run prefix, color, linestyle)
-    ("DSRL π(w|corrupt(s),h)", "dsrl-nolip-hist-corrupt", "#124690", "-"),
-    ("DSRL π(w|s,h)", "dsrl-nolip-hist", "#B84A0A", "-"),
-    ("DSRL Markov π(w|s)", "dsrl-nolip-markov", "#888888", "-"),
-    ("DSRL Markov π(w|corrupt(s))", "dsrl-nolip-markov-corrupt", "#892B5D", "-"),
-    ("DSRL π(w|corrupt(s),h), LoLip-50 flow", "dsrl-hist-corrupt", "#124690", "--"),
-    ("DSRL π(w|s,h), LoLip-50 flow", "dsrl-hist", "#B84A0A", "--"),
-    ("DSRL Markov π(w|s), LoLip-50 flow", "dsrl-markov", "#888888", "--"),
-    ("Latent-intention PPO", "clutter-img-latent-ppo-r18", "#0E7A51", "-"),
+ARMS = [  # (label, run prefix, color, linestyle); no-LoLip flow (LoLip-50 runs cancelled)
+    ("π(w|corrupt(s),h)", "dsrl-nolip-hist-corrupt", "#124690", "-"),
+    ("Markov π(w|corrupt(s))", "dsrl-nolip-markov-corrupt", "#892B5D", "-"),
+    ("π(w|s,h)", "dsrl-nolip-hist", "#B84A0A", "-"),
+    ("Markov π(w|s)", "dsrl-nolip-markov", "#888888", "-"),
 ]
 ORACLE = 0.98  # index motor given the true target (clutter-idx-k1-g97-nobonus, test_bg)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--splits", nargs="+", default=["test_bg/clean", "val/noisy", "val/clean"])
+    ap.add_argument("--splits", nargs="+", default=["val/clean", "test_bg/clean", "val/noisy", "test_bg/noisy"])
     ap.add_argument("--seeds", nargs="+", type=int, default=[0, 1])
     ap.add_argument("--out", default=os.path.join(ROOT, "../plots", "dsrl_clutter.png"))
     a = ap.parse_args()
@@ -52,8 +48,8 @@ def main():
         ax.grid(alpha=0.25)
         for s in ("top", "right"):
             ax.spines[s].set_visible(False)
-    axs[0][0].legend(fontsize=7, loc="center left", frameon=False)
-    fig.suptitle("PickClutterYCBSearch: DSRL variants (deterministic, seed mean)")
+    axs[0][0].legend(fontsize=7.5, loc="lower right", frameon=False)
+    fig.suptitle("PickClutterYCBSearch DSRL (no-LoLip flow, 100M): perf@k, deterministic, seed mean")
     fig.tight_layout()
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
     fig.savefig(a.out, dpi=150)
