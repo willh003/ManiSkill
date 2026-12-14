@@ -12,6 +12,15 @@ Token of a failed attempt: [hit one-hot (N) | timeout flag (1) | success bit (1,
   feedback 'sparse':  none
   feedback 'unitvec': unit vector (2) from the reached candidate to the true target in the env's target_xy frame
                       (zero for timeouts / misses: no information about the target)
+  feedback 'motor' (clutter): [objects grasped during the attempt, multi-hot (N) | max object lift / LIFT_SUCCESS |
+                      10 * min TCP-to-nearest-object distance]; no target information; tells motor failures (grasped but
+                      not lifted, never reached) apart from wrong-target lifts
+Randomised dynamics (dyn=<dyn_rand set>, clutter): xi = (arm damping scale, arm action gain, latency) drawn per
+meta-episode (dyn_rand.py), applied in _reset_envs (damping) and step (gain, latency FIFO zero-filled at attempt start).
+Object-pose noise (part of xi): self.obs = what the deployed policy sees (object xy offset by a per-meta-episode
+constant ~ N(0, sigma^2) per object); self.obs_true = true state (oracle, critic). Identical when sigma = 0.
+Transition window (trans_M > 0): self.trans (n, M, 7 + act_dim + 1) = [10 * delta arm qpos | commanded action | valid]
+of the last M steps of the current attempt (zeroed at attempt start).
 Reward (training): 1[success] + shaping * (gamma * Phi(s') - Phi(s)), Phi = env potential towards the true target,
 Phi = 0 at terminal states. Potential-based over the whole meta-episode (resets included), so it does not change the
 optimal policy.
@@ -19,20 +28,23 @@ optimal policy.
 All tensors live on the env's device. One env.reset call per step covers both new episodes and attempt restores.
 """
 import gymnasium as gym
+import numpy as np
 import torch
 import torch.nn.functional as F
 
 import mani_skill.envs  # noqa: F401  (registers the search envs)
+import dyn_rand
 from fmnist_cue import add_noise
 
-FB_DIM = {"sparse": 0, "unitvec": 2}
+FB_DIM = {"sparse": 0, "unitvec": 2, "motor": None}  # motor: N + 2 (task-dependent)
+ARM = 7  # clutter (panda pd_joint_delta_pos): arm dims of the action
 TASKS = {"rollball": "RollBallSearch-v1", "clutter": "PickClutterYCBSearch-v1", "pusht": "PushTSearch-v1"}
 T_ATT = {"rollball": 80, "clutter": 75, "pusht": 120}
 
 
 class MultiAttemptEnv:
     def __init__(self, task, num_envs, K, feedback="sparse", T_att=None, gamma=0.99, shaping=1.0, seed=0, sim_kwargs=None,
-                 cue_shape=(1, 28, 28), success_bit=False):
+                 cue_shape=(1, 28, 28), success_bit=False, dyn=None, trans_M=0, obj_noise=True):
         self.task, self.K, self.fb, self.gamma, self.shaping = task, K, feedback, gamma, shaping
         self.T_att = T_att or T_ATT[task]
         self.env = gym.make(TASKS[task], num_envs=num_envs, obs_mode="state", reward_mode="normalized_dense",
@@ -40,7 +52,8 @@ class MultiAttemptEnv:
         self.n, self.dev = num_envs, self.env.device
         self.N = self.env.N_TARGETS
         self.sb = int(success_bit)
-        self.TD = self.N + 1 + self.sb + FB_DIM[feedback]
+        self.FB = self.N + 2 if feedback == "motor" else FB_DIM[feedback]
+        self.TD = self.N + 1 + self.sb + self.FB
         self.continue_on_success = False
         self.act_dim = self.env.single_action_space.shape[0]
         self.act_low = torch.as_tensor(self.env.single_action_space.low, device=self.dev)
@@ -59,6 +72,32 @@ class MultiAttemptEnv:
         self.cand_xy = torch.zeros(n, self.N, 2, device=dev)
         self.phi = torch.zeros(n, device=dev)
         self.active = torch.ones(n, dtype=torch.bool, device=dev)  # eval: envs that still run their episode
+        # motor-feedback trackers over the current attempt
+        self.att_grasp = torch.zeros(n, self.N, dtype=torch.bool, device=dev)
+        self.att_lift = torch.zeros(n, device=dev)
+        self.att_dist = torch.full((n,), 9.0, device=dev)
+        # randomised dynamics (always defined; nominal when dyn is None)
+        self.dyn, self.obj_noise = dyn, obj_noise
+        self.dyn_gen = torch.Generator(device=dev).manual_seed(seed + 12345)
+        self.dyn_d, self.dyn_g = torch.ones(n, device=dev), torch.ones(n, device=dev)
+        self.dyn_L = torch.zeros(n, dtype=torch.long, device=dev)
+        self.dyn_sig = torch.zeros(n, device=dev)
+        self.obj_off = torch.zeros(n, self.N, 2, device=dev)
+        self.obs_true = self.obs
+        self.cmd_hist = torch.zeros(n, dyn_rand.L_MAX + 1, self.act_dim, device=dev)  # [:, i] = command issued i steps ago
+        self._fill = torch.zeros(self.act_dim, device=dev)
+        if task == "clutter":
+            self._fill[ARM:] = 1.0  # pending command at attempt start: hold the arm, gripper open
+            arm = self.env.agent.controller.controllers["arm"]
+            nj = len(arm.joints)
+            self._arm = arm
+            self._k0 = [float(x) for x in np.broadcast_to(arm.config.stiffness, nj)]
+            self._d0 = [float(x) for x in np.broadcast_to(arm.config.damping, nj)]
+            self._fl = [float(x) for x in np.broadcast_to(arm.config.force_limit, nj)]
+            self._mode = arm.config.drive_mode
+        self.cmd_hist[:] = self._fill
+        self.trans_M = trans_M
+        self.trans = torch.zeros(n, max(trans_M, 1), ARM + self.act_dim + 1, device=dev)
 
     # ------------------------------------------------------------------ episodes
     def _reset_envs(self, idx, new):
@@ -67,13 +106,56 @@ class MultiAttemptEnv:
             return
         e = self.env
         start = e.start_params[idx] if hasattr(e, "start_params") else torch.zeros(len(idx), e.START_DIM, device=self.dev)
+        nn_ = idx[new]
+        if self.dyn is not None and len(nn_):
+            self.set_dyn(nn_, *dyn_rand.sample(self.dyn, len(nn_), self.dyn_gen, self.dev))
         obs, _ = e.reset(options=dict(env_idx=idx, start=start, start_mask=~new, target=self.target[idx]))
-        self.obs = obs
+        self.obs = self._perceive(obs)
+        self.att_grasp[idx] = False
+        self.att_lift[idx] = 0.0
+        self.att_dist[idx] = 9.0
+        self.cmd_hist[idx] = self._fill
+        self.trans[idx] = 0.0
         info = e.evaluate()
         self.phi[idx] = e.potential(info)[idx]
         nn = idx[new]
         if len(nn):
             self.cand_xy[nn] = e.target_xy()[nn]
+
+    def set_dyn(self, idx, d, g, L, sig=None):
+        """Set xi for sub-envs idx (damping goes to the PhysX joints of those sub-scenes; new object-pose offsets)."""
+        self.dyn_d[idx], self.dyn_g[idx], self.dyn_L[idx] = d, g, L
+        if sig is not None:
+            self.dyn_sig[idx] = sig
+            self.obj_off[idx] = sig[:, None, None] * torch.randn(len(idx), self.N, 2, generator=self.dyn_gen, device=self.dev)
+        dl = d.tolist()
+        for ji, joint in enumerate(self._arm.joints):
+            objs = joint._objs
+            for e_i, de in zip(idx.tolist(), dl):
+                objs[e_i].set_drive_properties(self._k0[ji], self._d0[ji] * de, self._fl[ji], self._mode)
+
+    def set_dyn_set(self, name, seed=0):
+        """Switch the dynamics set used for new meta-episodes and reseed its RNG (identical draws across agents)."""
+        self.dyn = name
+        self.dyn_gen.manual_seed(seed + 12345)
+
+    def _perceive(self, obs):
+        """True obs -> the deployed policy's obs (object xy + offset). Clutter state layout: qpos 9 | qvel 9 | tcp 7 |
+        obj_pose 5 x 7 (xyz, quat) | lift 5 | grasped 5."""
+        self.obs_true = obs
+        if self.task != "clutter" or not self.obj_noise or not bool((self.dyn_sig > 0).any()):
+            return obs
+        o = obs.clone()
+        p = o[:, 25:25 + 7 * self.N].view(-1, self.N, 7)
+        p[..., :2] += self.obj_off
+        return o
+
+    def dyn_feat(self):
+        return dyn_rand.feat(self.dyn_d, self.dyn_g, self.dyn_L)
+
+    def dyn_obs(self):
+        """Oracle input: [xi features | commands still pending (issued 1..L_MAX steps ago)]."""
+        return torch.cat([self.dyn_feat(), self.cmd_hist[:, 1:].flatten(1)], 1)
 
     def begin(self, idx, cue, target, new_mask=None):
         """Start new episodes in sub-envs idx with the given cue images (float, already noisy) and targets."""
@@ -103,9 +185,28 @@ class MultiAttemptEnv:
         auto_reset_data: (x8, y) training cues -> finished episodes restart immediately with a new cue.
         Otherwise finished envs become inactive (eval) and keep stepping without effect on the results."""
         e = self.env
-        a = self.act_low + (action.clamp(-1, 1) + 1) * 0.5 * (self.act_high - self.act_low)
+        cmd = action.clamp(-1, 1)
+        ar = torch.arange(self.n, device=self.dev)
+        if self.task == "clutter":
+            gc = cmd.clone()
+            gc[:, :ARM] = (gc[:, :ARM] * self.dyn_g[:, None]).clamp(-1, 1)
+            self.cmd_hist = torch.cat([gc[:, None], self.cmd_hist[:, :-1]], 1)
+            exe = self.cmd_hist[ar, self.dyn_L]
+            q0 = e.agent.robot.get_qpos()[:, :ARM].clone() if self.trans_M else None
+        else:
+            exe = cmd
+        a = self.act_low + (exe + 1) * 0.5 * (self.act_high - self.act_low)
         obs, _, _, _, info = e.step(a)
-        self.obs = obs
+        self.obs = self._perceive(obs)
+        if self.task == "clutter":
+            if self.trans_M:
+                dq = (e.agent.robot.get_qpos()[:, :ARM] - q0) * 10.0
+                new = torch.cat([dq, cmd, torch.ones(self.n, 1, device=self.dev)], 1)
+                self.trans = torch.cat([self.trans[:, 1:], new[:, None]], 1)
+            self.att_grasp |= info["obj_grasped"]
+            self.att_lift = torch.maximum(self.att_lift, info["obj_lift"].max(1).values)
+            dist = torch.linalg.norm(e._obj_p() - e.agent.tcp.pose.p[:, None], dim=-1).min(1).values
+            self.att_dist = torch.minimum(self.att_dist, dist)
         out = e.attempt_outcome(info)
         hit, success = out["hit"], out["success"] & self.active
         self.t += 1
@@ -114,7 +215,6 @@ class MultiAttemptEnv:
         fail = self.active & ~success & (reached | timeout)
         ended = success | fail
         nxt = ended if self.continue_on_success else fail  # attempts that end without ending the episode by success
-        ar = torch.arange(self.n, device=self.dev)
         hit_c = hit.clamp(min=0)
         repeat = fail & reached & self.tried[ar, hit_c]
         k_before = self.k.clone()
@@ -128,6 +228,10 @@ class MultiAttemptEnv:
             v = self.cand_xy[ar, self.target] - self.cand_xy[ar, hit_c]
             v = v / torch.linalg.norm(v, dim=1, keepdim=True).clamp(min=1e-6)
             tok[:, self.N + 1 + self.sb:] = v * (reached & ~success)[:, None].float()
+        elif self.fb == "motor":
+            from mani_skill.envs.tasks.tabletop.pick_clutter_ycb_search import LIFT_SUCCESS
+            tok[:, self.N + 1 + self.sb:] = torch.cat([self.att_grasp.float(), (self.att_lift / LIFT_SUCCESS).clamp(0, 2)[:, None],
+                                                       (10 * self.att_dist).clamp(max=5)[:, None]], 1)
         fi = nxt.nonzero().squeeze(1)
         slot = self.k.clamp(max=self.K - 1)
         self.tok[fi, slot[fi]] = tok[fi]

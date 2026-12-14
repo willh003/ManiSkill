@@ -53,6 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ppo"))
 from run_logging import LOG_ROOT, RunDir  # noqa: E402
 
 import obj_cue  # noqa: E402
+from dyn_rand import FEAT_DIM as DYN_FEAT_DIM, L_MAX as DYN_L_MAX  # noqa: E402
 from attempt_env import MultiAttemptEnv, T_ATT  # noqa: E402
 from fmnist_cue import eval_sets  # noqa: E402
 from models import TFEnc, mlp  # noqa: E402
@@ -60,7 +61,8 @@ from obj_cue import RGBCueEncoder  # noqa: E402
 from ppo_icl import summarize  # noqa: E402
 
 CUE_SHAPE = (3, 64, 64)
-CUE_INPUTS = ("image", "index", "index+image", "vae", "resnet50", "resnet18")
+DYN_OBS_DIM = DYN_FEAT_DIM + DYN_L_MAX * 8  # attempt_env.dyn_obs: xi features + pending commands (act_dim 8)
+CUE_INPUTS = ("image", "index", "index+image", "vae", "resnet50", "resnet18", "index+dyn")
 
 
 def ramp(step, r):
@@ -113,7 +115,8 @@ class ClutterAgent(nn.Module):
         self.probe_aux = False  # True: the probe's CE also trains the shared features (aux loss)
         self.enc = obj_cue.ResNetCueEncoder(res=resnet_res, arch=cue_input) if cue_input.startswith("resnet") else RGBCueEncoder()
         self.vae = None
-        cue_dim = {"image": self.enc.out, "resnet50": self.enc.out, "resnet18": self.enc.out, "index": N, "index+image": N + self.enc.out}.get(cue_input)
+        cue_dim = {"image": self.enc.out, "resnet50": self.enc.out, "resnet18": self.enc.out, "index": N, "index+image": N + self.enc.out,
+                   "index+dyn": N + DYN_OBS_DIM}.get(cue_input)
         if cue_input == "vae":  # frozen pretrained encoder (train_cue_vae.py); z = normalised posterior mean
             ck = torch.load(obj_cue.DATA / "cue_vae.pt", map_location="cpu")
             self.vae = obj_cue.CueVAE(ck["z_dim"])
@@ -139,9 +142,11 @@ class ClutterAgent(nn.Module):
         self.probe = mlp(self.feat_dim, N, n=2, out_std=0.01)
         self.critic = mlp(obs_dim + priv_dim + 2 + K * td + self.M, 1, out_std=1.0)
 
-    def feat(self, cue, tok, k, tgt=None):
+    def feat(self, cue, tok, k, tgt=None, dyn=None):
         ci = self.cue_input
-        if ci in ("image", "resnet50", "resnet18"):
+        if ci == "index+dyn":  # dynamics-aware oracle: true target + xi features + pending commands (attempt_env.dyn_obs)
+            z = [F.one_hot(tgt, self.N).float(), self.E.dyn_obs() if dyn is None else dyn]
+        elif ci in ("image", "resnet50", "resnet18"):
             z = [self.enc(cue)]
         elif ci == "index":  # true target index (sanity check)
             z = [F.one_hot(tgt, self.N).float()]
@@ -155,10 +160,10 @@ class ClutterAgent(nn.Module):
             z += [self.hist(tok, k), (k.float() / self.K)[:, None]]
         return torch.cat(z, -1)
 
-    def mean(self, obs, tfrac, cue, tok, k, tgt=None, c=None, eps=None):
+    def mean(self, obs, tfrac, cue, tok, k, tgt=None, c=None, eps=None, dyn=None):
         """Returns (action mean, probe logits on detached features); pick: (action mean, pick logits).
         pick: c given (PPO update) or chosen here for sub-envs at an attempt start (self.E.t == 0; rollouts / evals)."""
-        f = self.feat(cue, tok, k, tgt)
+        f = self.feat(cue, tok, k, tgt, dyn)
         if self.agent in ("pick", "latent"):
             lg = self.probe(f) if self.agent == "pick" else self.hi(f)
             self.hi_lg = lg
@@ -242,6 +247,9 @@ def parse():
                    help="an episode ending without success pays Phi_end/(1-gamma) (off: pays 0, like ppo_icl --reward dense)")
     p.add_argument("--critic_warmup_iters", type=int, default=None, help="default 0 markov, 5 icl")
     p.add_argument("--init_from", default=None, help="checkpoint of an earlier run (train images only)")
+    p.add_argument("--dyn", default=None, help="randomised dynamics set for training (dyn_rand.DYN_SETS), e.g. train")
+    p.add_argument("--eval_dyn_sets", nargs="+", default=None,
+                   help="final eval: repeat the eval under each of these dynamics sets (keys <split>/<cond>@<set>)")
     p.add_argument("--train_noise", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--noise_ramp", type=float, nargs=2, default=None,
                    help="cue alpha_max 0->1 between these fractions of training (default markov .05 .3; icl 0 0 = full "
@@ -385,7 +393,8 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
     run = RunDir(str(LOG_ROOT / "runs" / args.name), args)
     E = MultiAttemptEnv("clutter", args.num_envs, args.K, args.feedback, args.T_att, args.gamma, shaping=args.shaping,
-                        seed=args.seed, cue_shape=CUE_SHAPE, success_bit=not args.stop_on_success)
+                        seed=args.seed, cue_shape=CUE_SHAPE, success_bit=not args.stop_on_success, dyn=args.dyn,
+                        obj_noise=False)  # this script trains on the true state (oracles); object-pose noise is for DSRL
     E.continue_on_success = not args.stop_on_success
     dev = E.dev
     data = obj_cue.load_cues(dev)
@@ -453,6 +462,8 @@ def main():
     b_tok, b_k, b_t, b_tgt = z(args.K, E.TD), z(dt=torch.long), z(), z(dt=torch.long)
     b_a, b_logp, b_r, b_done, b_v, b_c = z(E.act_dim), z(), z(), z(), z(), z(dt=torch.long)
     b_first, b_zlp, b_vexp, b_eps = z(), z(), z(), z(max(1, args.intent_dim))  # latent / intent_dim
+    use_dyn = args.cue_input == "index+dyn"
+    b_dyn = z(DYN_OBS_DIM if use_dyn else 1)
 
     def amax(step):
         return ramp(step, [f * args.total_timesteps for f in args.noise_ramp]) if args.train_noise else 0.0
@@ -485,7 +496,10 @@ def main():
                     E.cue = AN.cue(E.k)
                 b_obs[s], b_priv[s], b_cue[s] = E.obs, E.priv(), (E.cue * (0.0 if args.blind_cue else 1.0)).half()
                 b_tok[s], b_k[s], b_t[s], b_tgt[s] = E.tok, E.k, E.t_frac(), E.target
-                mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k, E.target)
+                if use_dyn:
+                    b_dyn[s] = E.dyn_obs()
+                mean, _ = agent.mean(E.obs, E.t_frac(), b_cue[s].float(), E.tok, E.k, E.target,
+                                     dyn=b_dyn[s] if use_dyn else None)
                 if agent.c is not None:
                     b_c[s] = agent.c
                 if args.intent_dim:
@@ -542,7 +556,7 @@ def main():
         fl = lambda x: x.reshape(B, *x.shape[2:])  # noqa: E731
         f_obs, f_priv, f_cue, f_tok, f_k, f_t, f_tgt = (fl(x) for x in (b_obs, b_priv, b_cue, b_tok, b_k, b_t, b_tgt))
         f_a, f_lp, f_adv, f_ret, f_c = fl(b_a), fl(b_logp), fl(adv), fl(ret), fl(b_c)
-        f_first, f_zlp, f_eps = fl(b_first), fl(b_zlp), fl(b_eps)
+        f_first, f_zlp, f_eps, f_dyn = fl(b_first), fl(b_zlp), fl(b_eps), fl(b_dyn)
         adv_n = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
         fa_hi = fl(adv_hi)
         fm_all = f_first > 0
@@ -561,7 +575,7 @@ def main():
                 if not warm:
                     mean, pl = agent.mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j], f_tgt[j],
                                           c=f_c[j] if args.agent in ("pick", "latent") else None,
-                                          eps=f_eps[j] if args.intent_dim else None)
+                                          eps=f_eps[j] if args.intent_dim else None, dyn=f_dyn[j] if use_dyn else None)
                     logratio = agent.dist(mean).log_prob(f_a[j]).sum(1) - f_lp[j]
                     ratio = logratio.exp()
                     with torch.no_grad():
@@ -653,8 +667,16 @@ def main():
     else:
         splits = ("train", "val", "test", "test_shift") + (("test_bg",) if "test_bg" in data else ())
         full = ("test", "test_bg") if args.agent in ("icl", "pick", "latent") else ("train", "test", "test_shift")
-        res = evaluate(agent, E, data, args.final_eval_n, True, splits, full_splits=full)
-        conds = ("clean", "noisy")
+        if args.eval_dyn_sets:
+            res = {}
+            for ds in args.eval_dyn_sets:
+                E.set_dyn_set(ds, seed=0)
+                r = evaluate(agent, E, data, args.final_eval_n, False, ("val",), clean_only=True)
+                res.update({f"{k}@{ds}": v for k, v in r.items()})
+            splits, conds = ("val",), tuple(f"clean@{ds}" for ds in args.eval_dyn_sets)
+        else:
+            res = evaluate(agent, E, data, args.final_eval_n, True, splits, full_splits=full)
+            conds = ("clean", "noisy")
     run.save_json("results.json", dict(name=args.name, task="clutter", cue="objimg", agent=args.agent, K=args.K,
                                         T_att=args.T_att, seed=args.seed, steps=gstep, deterministic=True,
                                         init_from=args.init_from, final_cues=args.final_cues, results=res))
