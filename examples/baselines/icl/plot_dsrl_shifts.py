@@ -25,7 +25,7 @@ ROWS = [
     ("actuation / sensing", ["none", "act_gain0.5", "act_gain0.75", "act_gain1.5", "act_noise0.2", "act_noise0.5",
                              "act_noise1.0", "delay1", "delay2", "delay4", "obs_noise0.1", "obs_noise0.3",
                              "obs_noise1.0"]),
-    ("cue image (clean)", ["test", "view_low", "view_top", "near", "far", "roll90", "roll180", "blur", "lowres", "bright",
+    ("cue image", ["test", "view_low", "view_top", "near", "far", "roll90", "roll180", "blur", "lowres", "bright",
                            "dark", "tint", "distractor", "occlude", "hue", "gray", "combo", "bg"]),
 ]
 LABEL = {"none": "train dyn.", "mass0.5": "mass ×.5", "mass2": "mass ×2", "mass4": "mass ×4", "mass8": "mass ×8",
