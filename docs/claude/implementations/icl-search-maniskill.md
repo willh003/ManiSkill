@@ -185,3 +185,17 @@ Steer a frozen multimodal flow policy through its initial noise (DSRL). Experime
   - The agent's `mean()` returns this step's env action, so `ppo_clutter.evaluate` / `rollout_eval` are reused unchanged (same results.json format).
   - Variants: `--hist/--no-hist`, `--train_noise/--no-train_noise` (α~U(0,1)).
 - **Launch:** `scripts/cluster/launch_dsrl_clutter.sh <lolip|nolip> <seed>` (Tillicum, 3 chained 8h jobs, run dirs on /gpfs/projects/stf).
+
+## DSRL clutter with randomised dynamics (2026-12-14)
+- **`dyn_rand.py`.** ξ = (damping scale, action gain, latency, object-pose noise σ); sets `train` / `interp` / `extrap_*` / `nominal`.
+- **`attempt_env.MultiAttemptEnv(dyn=<set>, trans_M=8, feedback="motor", obj_noise=True)`.**
+  - Damping is set per sub-scene at the start of each new meta-episode (PhysX joint drive properties can be changed after GPU init, per env).
+  - Gain and latency are applied in `step`; the command FIFO `cmd_hist` is zero-filled at attempt start (arm hold, gripper open).
+  - `E.obs` is the noisy view; `E.obs_true` is the true state.
+  - `set_dyn_set(name, seed)` gives identical eval draws across agents.
+  - `dyn_obs()` = ξ features + pending commands (oracle input).
+- **`ppo_clutter.py`.** `--cue_input index+dyn`, `--dyn`, `--eval_dyn_sets`; always trains on the true state (`obj_noise=False`).
+- **`collect_flow_demos_clutter.py --dyn train`.** Also used by `train_flow_clutter.py --dyn` for per-set rollouts.
+- **`dsrl_clutter.py`.** `--dyn train --trans --feedback motor`; the critic gets [priv, ξ features, σ]. The final eval also covers every dynamics set (keys `<split>/clean@<set>`).
+- **`eval_dsrl_dyn.py`.** Any DSRL checkpoint under every dynamics set.
+- **Launcher.** `scripts/cluster/launch_dsrl_dyn.sh <seed> [full tok trans markov]`.
