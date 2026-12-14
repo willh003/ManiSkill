@@ -38,8 +38,14 @@ class PickClutterYCBSearchEnv(SearchMixin, BaseEnv):
     N_TARGETS = N
     START_DIM = 3 * N + 7  # per-object (x, y, yaw), arm qpos noise
 
-    def __init__(self, *args, robot_uids="panda", robot_init_qpos_noise=0.02, **kwargs):
+    def __init__(self, *args, robot_uids="panda", robot_init_qpos_noise=0.02, obj_mass_scale=1.0, obj_friction=None,
+                 arm_stiffness_scale=1.0, arm_damping_scale=1.0, **kwargs):
+        """Test-time dynamics shifts (defaults = training dynamics): obj_mass_scale multiplies every object's mass;
+        obj_friction sets the objects' static+dynamic friction (default material 0.3); arm_{stiffness,damping}_scale
+        multiply the arm PD gains (default 1000 / 100)."""
         self.robot_init_qpos_noise = robot_init_qpos_noise
+        self.obj_mass_scale, self.obj_friction = obj_mass_scale, obj_friction
+        self.arm_stiffness_scale, self.arm_damping_scale = arm_stiffness_scale, arm_damping_scale
         info = load_json(ASSET_DIR / "assets/mani_skill2_ycb/info_pick_v0.json")
         bb = [info[m]["bbox"] for m in MODEL_IDS]
         self._rest_z = [-b["min"][2] for b in bb]
@@ -62,6 +68,12 @@ class PickClutterYCBSearchEnv(SearchMixin, BaseEnv):
 
     def _load_agent(self, options: dict):
         super()._load_agent(options, sapien.Pose(p=[-0.615, 0, 0]))
+        if self.arm_stiffness_scale != 1.0 or self.arm_damping_scale != 1.0:
+            for c in self.agent.controllers.values():  # one CombinedController per control mode
+                arm = c.controllers["arm"] if hasattr(c, "controllers") else c
+                arm.config.stiffness = np.asarray(arm.config.stiffness) * self.arm_stiffness_scale
+                arm.config.damping = np.asarray(arm.config.damping) * self.arm_damping_scale
+                arm.set_drive_property()
 
     def _load_scene(self, options: dict):
         self.table_scene = TableSceneBuilder(env=self, robot_init_qpos_noise=0.0)
@@ -70,7 +82,15 @@ class PickClutterYCBSearchEnv(SearchMixin, BaseEnv):
         for i, m in enumerate(MODEL_IDS):
             b = actors.get_actor_builder(self.scene, id=f"ycb:{m}")
             b.initial_pose = sapien.Pose(p=[0.3 * i, 1.0, self._rest_z[i]])
-            self.objs.append(b.build(name=f"obj{i}-{m}"))
+            obj = b.build(name=f"obj{i}-{m}")
+            if self.obj_mass_scale != 1.0:
+                obj.mass = float(obj.mass[0]) * self.obj_mass_scale
+            if self.obj_friction is not None:
+                mat = sapien.physx.PhysxMaterial(self.obj_friction, self.obj_friction, 0.0)
+                for e in obj._objs:
+                    for sh in e.find_component_by_type(sapien.physx.PhysxRigidDynamicComponent).get_collision_shapes():
+                        sh.physical_material = mat
+            self.objs.append(obj)
         self.rest_z = torch.tensor(self._rest_z, device=self.device)
 
     def set_precision(self, f):
