@@ -15,6 +15,10 @@ the start of every rollout (so the bootstrap state is a decision state). PPO is 
 between decisions is summed with per-step discounting, the bootstrap is discounted by gamma^tau, GAE runs over decision
 points; policy / value losses on decision steps only.
 Critic (asymmetric): [normalised obs, privileged obs (true target), t/T_att, k/K, tokens]. Probe: detached diagnostic.
+Randomised dynamics (--dyn train; attempt_env / dyn_rand): damping, action gain, latency and object-pose noise per
+meta-episode; the flow and noise policy see the noisy obs, the critic additionally gets xi (privileged).
+  --trans     + transition-window encoder (last trans_M steps of [10 dq_arm | commanded action | valid] in this attempt)
+  --feedback motor   attempt tokens + [grasped multi-hot | max lift | min TCP-object distance]
 Reward, episodes, evaluation and results.json: as ppo_clutter.py (forced K, deterministic = mean w, perf@k etc.).
 Outputs: logs/runs/<name>/ (config.json, metrics.jsonl, checkpoints/{last,final}.pt, results.json); resumes from last.pt.
 """
@@ -28,6 +32,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal
 
+import dyn_rand
 import obj_cue
 from attempt_env import MultiAttemptEnv, T_ATT
 from flow_policy import load_flow
@@ -37,7 +42,7 @@ from train_flow_clutter import ChunkRunner
 
 
 class DSRLAgent(nn.Module):
-    def __init__(self, flow, priv_dim, N, td, K, hist, noise_max=2.0, logstd_init=0.0):
+    def __init__(self, flow, priv_dim, N, td, K, hist, noise_max=2.0, logstd_init=0.0, trans_shape=None):
         super().__init__()
         self._flow = [flow]  # frozen, kept out of state_dict
         self.N, self.K, self.H, self.A = N, K, flow.H, flow.act_dim
@@ -45,7 +50,8 @@ class DSRLAgent(nn.Module):
         self.enc = obj_cue.ResNetCueEncoder(res=64, arch="resnet18")
         self.hist = TFEnc(td, K) if hist else None
         cd = flow.cond_dim
-        self.feat_dim = self.enc.out + (self.hist.out + 1 if hist else 0)
+        self.trans_enc = mlp(int(np.prod(trans_shape)), 64, h=256, n=2, out_std=1.0) if trans_shape else None
+        self.feat_dim = self.enc.out + (self.hist.out + 1 if hist else 0) + (64 if trans_shape else 0)
         self.actor = mlp(cd + self.feat_dim, self.H * self.A, out_std=0.01)
         self.logstd = nn.Parameter(torch.ones(1, self.H * self.A) * logstd_init)
         self.critic = mlp(cd + priv_dim + 1 + K * td, 1, out_std=1.0)
@@ -56,15 +62,17 @@ class DSRLAgent(nn.Module):
     def flow(self):
         return self._flow[0]
 
-    def feat(self, cue, tok, k):
+    def feat(self, cue, tok, k, trans=None):
         z = [self.enc(cue)]
         if self.hist is not None:
             z += [self.hist(tok, k), (k.float() / self.K)[:, None]]
+        if self.trans_enc is not None:
+            z.append(self.trans_enc(trans.float().flatten(1)))
         return torch.cat(z, -1)
 
-    def w_mean(self, obs, tfrac, cue, tok, k):
+    def w_mean(self, obs, tfrac, cue, tok, k, trans=None):
         """-> (mean of w (B, H*A), probe logits on detached features)."""
-        f = self.feat(cue, tok, k)
+        f = self.feat(cue, tok, k, trans)
         return self.actor(torch.cat([self.flow.cond(obs, tfrac), f], -1)), self.probe(f.detach())
 
     def dist(self, mean):
@@ -90,7 +98,7 @@ class DSRLAgent(nn.Module):
         ni = R.need(self.E.t).nonzero().squeeze(1)
         ch = None
         if len(ni):
-            wm, pl[ni] = self.w_mean(obs[ni], tfrac[ni], cue[ni], tok[ni], k[ni])
+            wm, pl[ni] = self.w_mean(obs[ni], tfrac[ni], cue[ni], tok[ni], k[ni], self.E.trans[ni])
             ch = self.decode(obs[ni], tfrac[ni], wm)
         return R.act(ni, ch), pl
 
@@ -121,6 +129,10 @@ def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--flow", default=None, help="default logs/runs/dsrl-flow-clutter-s{seed}/checkpoints/final.pt")
     p.add_argument("--hist", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--dyn", default=None, help="randomised dynamics + object-pose noise set for training (dyn_rand), e.g. train")
+    p.add_argument("--trans", action="store_true", help="noise policy also sees the within-attempt transition window")
+    p.add_argument("--trans_M", type=int, default=8)
+    p.add_argument("--feedback", default="sparse", choices=["sparse", "motor"])
     p.add_argument("--train_noise", action=argparse.BooleanOptionalAction, default=True,
                    help="corrupt(s): training cue noise alpha ~ U(0, 1) per meta-episode")
     p.add_argument("--enc_init", default=None, help="resnet18 cue encoder init (default clutter-img-sanity-resnet18-s{seed})")
@@ -157,7 +169,7 @@ def parse():
     a = p.parse_args()
     a.flow = a.flow or str(LOG_ROOT / "runs" / f"dsrl-flow-clutter-s{a.seed}" / "checkpoints" / "final.pt")
     a.enc_init = a.enc_init or str(LOG_ROOT / "runs" / f"clutter-img-sanity-resnet18-s{a.seed}" / "checkpoints" / "final.pt")
-    variant = ("hist" if a.hist else "markov") + ("-corrupt" if a.train_noise else "")
+    variant = ("hist" if a.hist else "markov") + ("-trans" if a.trans else "") + ("-corrupt" if a.train_noise else "")
     a.name = a.name or f"dsrl-{variant}-s{a.seed}"
     return a
 
@@ -169,7 +181,8 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     run = RunDir(str(LOG_ROOT / "runs" / args.name), args)
-    E = MultiAttemptEnv("clutter", args.num_envs, args.K, "sparse", args.T_att, args.gamma, shaping=args.shaping,
+    E = MultiAttemptEnv("clutter", args.num_envs, args.K, args.feedback, args.T_att, args.gamma, shaping=args.shaping,
+                        dyn=args.dyn, trans_M=args.trans_M if args.trans else 0,
                         seed=args.seed, cue_shape=CUE_SHAPE, success_bit=True)
     E.continue_on_success = True
     dev = E.dev
@@ -181,7 +194,10 @@ def main():
     flow = load_flow(args.flow, dev)
     if args.flow_steps:
         flow.steps = args.flow_steps
-    agent = DSRLAgent(flow, E.priv_dim, E.N, E.TD, args.K, args.hist, args.noise_max).to(dev)
+    pdim = E.priv_dim + (dyn_rand.FEAT_DIM + 1 if args.dyn else 0)
+    priv = (lambda: torch.cat([E.priv(), E.dyn_feat(), E.dyn_sig[:, None]], 1)) if args.dyn else E.priv  # noqa: E731
+    agent = DSRLAgent(flow, pdim, E.N, E.TD, args.K, args.hist, args.noise_max,
+                      trans_shape=tuple(E.trans.shape[1:]) if args.trans else None).to(dev)
     agent.E = E
     ek = torch.load(args.enc_init, map_location=dev, weights_only=False)["agent"]
     agent.enc.load_state_dict({k[4:]: v for k, v in ek.items() if k.startswith("enc.")})
@@ -221,7 +237,8 @@ def main():
 
     am = 1.0 if args.train_noise else 0.0
     z = lambda *s, dt=torch.float: torch.zeros(T, n, *s, dtype=dt, device=dev)  # noqa: E731
-    b_obs, b_priv, b_cue = z(E.obs_dim), z(E.priv_dim), z(*CUE_SHAPE, dt=torch.float16)
+    b_obs, b_priv, b_cue = z(E.obs_dim), z(pdim), z(*CUE_SHAPE, dt=torch.float16)
+    b_trans = z(*E.trans.shape[1:], dt=torch.float16)
     b_tok, b_k, b_t, b_tgt = z(K, E.TD), z(dt=torch.long), z(), z(dt=torch.long)
     b_w, b_logp, b_r, b_done, b_v, b_dec = z(agent.H * agent.A), z(), z(), z(), z(), z()
 
@@ -244,12 +261,12 @@ def main():
             for s in range(T):
                 need = R.need(E.t)
                 ni = need.nonzero().squeeze(1)
-                b_obs[s], b_priv[s], b_cue[s] = E.obs, E.priv(), E.cue.half()
+                b_obs[s], b_priv[s], b_cue[s], b_trans[s] = E.obs, priv(), E.cue.half(), E.trans.half()
                 b_tok[s], b_k[s], b_t[s], b_tgt[s] = E.tok, E.k, E.t_frac(), E.target
                 b_dec[s] = need.float()
                 ch = None
                 if len(ni):
-                    wm, _ = agent.w_mean(E.obs[ni], E.t_frac()[ni], E.cue[ni], E.tok[ni], E.k[ni])
+                    wm, _ = agent.w_mean(E.obs[ni], E.t_frac()[ni], E.cue[ni], E.tok[ni], E.k[ni], E.trans[ni])
                     dist = agent.dist(wm)
                     w = dist.sample()
                     b_w[s, ni], b_logp[s, ni] = w, dist.log_prob(w).sum(1)
@@ -274,12 +291,13 @@ def main():
                 stats["phi"] += E.phi.mean().item()
                 stats["nphi"] += 1
                 stats["dec"] += len(ni)
-            v_boot = agent.value(E.obs, E.priv(), E.t_frac(), E.k_frac(), E.tok)
+            v_boot = agent.value(E.obs, priv(), E.t_frac(), E.k_frac(), E.tok)
             adv, ret = smdp_gae(b_r, b_done, b_dec, b_v, v_boot, args.gamma, args.gae_lambda)
         agent.train()
         sel = b_dec.flatten() > 0
         fl = lambda x: x.reshape(T * n, *x.shape[2:])[sel]  # noqa: E731
         f_obs, f_priv, f_cue, f_tok, f_k, f_t, f_tgt = (fl(x) for x in (b_obs, b_priv, b_cue, b_tok, b_k, b_t, b_tgt))
+        f_trans = fl(b_trans)
         f_w, f_lp, f_adv, f_ret = fl(b_w), fl(b_logp), fl(adv), fl(ret)
         B = len(f_w)
         mb = max(1, B // args.num_minibatches)
@@ -293,7 +311,7 @@ def main():
                 j = perm[i0:i0 + mb]
                 loss = torch.zeros((), device=dev)
                 if not warm:
-                    wm, pl = agent.w_mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j])
+                    wm, pl = agent.w_mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j], f_trans[j])
                     d_ = agent.dist(wm)
                     logratio = d_.log_prob(f_w[j]).sum(1) - f_lp[j]
                     ratio = logratio.exp()
@@ -361,6 +379,13 @@ def main():
         save("final.pt", n_iters)
     splits = ("train", "val", "test", "test_shift") + (("test_bg",) if "test_bg" in data else ())
     res = evaluate(agent, E, data, args.final_eval_n, True, splits, full_splits=("test", "test_bg"))
+    if args.dyn:  # every dynamics set (held-out interp / extrap included), clean val and test_bg cues: keys <split>/clean@<set>
+        for ds in dyn_rand.DYN_SETS:
+            E.set_dyn_set(ds, seed=0)
+            r = evaluate(agent, E, data, args.final_eval_n, False, ("val", "test_bg"), clean_only=True)
+            res.update({f"{k}@{ds}": v for k, v in r.items()})
+            print(f"[final dyn] {ds}: " + "  ".join(f"{k}: {[round(x, 3) for x in v['perf_at_k']]}" for k, v in r.items()), flush=True)
+        E.set_dyn_set(args.dyn, seed=0)
     run.save_json("results.json", dict(name=args.name, task="clutter", cue="objimg", agent="dsrl", hist=args.hist,
                                         train_noise=args.train_noise, K=K, T_att=args.T_att, seed=args.seed, steps=gstep,
                                         deterministic=True, flow=args.flow, results=res))

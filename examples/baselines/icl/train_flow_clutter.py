@@ -89,6 +89,7 @@ def main():
     p.add_argument("--val_every", type=int, default=1000)
     p.add_argument("--rollout_every", type=int, default=20000)
     p.add_argument("--rollout_envs", type=int, default=2048)
+    p.add_argument("--dyn", default=None, help="rollout evals under this dyn_rand set (flows trained on --dyn demos)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--name", default=None)
     a = p.parse_args()
@@ -148,7 +149,7 @@ def main():
             if it % a.rollout_every == 0 or it == a.iters:
                 if E is None:
                     E = MultiAttemptEnv("clutter", a.rollout_envs, 1, "sparse", T_ATT["clutter"], 0.97, seed=a.seed + 7,
-                                        cue_shape=(1, 1, 1), success_bit=True)
+                                        cue_shape=(1, 1, 1), success_bit=True, dyn=a.dyn)
                     E.continue_on_success = True
                 r = eval_flow(ema, E)
                 m.update({f"rollout/{k}": v for k, v in r.items() if k != "lift_dist"})
@@ -159,7 +160,14 @@ def main():
                   f"viol {m['train_lolip_frac']:.3f}/{vf:.3f} gn {float(gn):.2f} ({time.time() - t0:.0f}s)", flush=True)
             save("last.pt")
     save("final.pt")
-    run.save_json("results.json", dict(name=a.name, rollout=r, val_cfm=hist["val_cfm"][-1][1], val_lolip=hist["val_lolip"][-1][1]))
+    rd = {}
+    if a.dyn:  # base-flow rollouts per dynamics set (random w)
+        for ds in ("nominal", "train", "interp"):
+            E.set_dyn_set(ds, seed=0)
+            rd[ds] = eval_flow(ema, E)
+            print(f"  rollout@{ds}: {rd[ds]}", flush=True)
+    run.save_json("results.json", dict(name=a.name, rollout=r, rollout_dyn=rd, val_cfm=hist["val_cfm"][-1][1],
+                                       val_lolip=hist["val_lolip"][-1][1]))
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
