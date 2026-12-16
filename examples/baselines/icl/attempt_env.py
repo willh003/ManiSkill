@@ -42,6 +42,14 @@ TASKS = {"rollball": "RollBallSearch-v1", "clutter": "PickClutterYCBSearch-v1", 
 T_ATT = {"rollball": 80, "clutter": 75, "pusht": 120}
 
 
+def swap_index(y_all, y, g=None, tries=16):
+    """For each label in y, the index of a random image in the pool (labels y_all) whose label differs."""
+    j = torch.randint(0, len(y_all), (len(y), tries), device=y.device, generator=g)
+    ok = y_all[j] != y[:, None]
+    first = ok.float().argmax(1)  # P(no differing label in 16 draws) ~ (1/N)^16
+    return j.gather(1, first[:, None]).squeeze(1)
+
+
 class MultiAttemptEnv:
     def __init__(self, task, num_envs, K, feedback="sparse", T_att=None, gamma=0.99, shaping=1.0, seed=0, sim_kwargs=None,
                  cue_shape=(1, 28, 28), success_bit=False, dyn=None, trans_M=0, obj_noise=True):
@@ -78,6 +86,7 @@ class MultiAttemptEnv:
         self.att_dist = torch.full((n,), 9.0, device=dev)
         # randomised dynamics (always defined; nominal when dyn is None)
         self.dyn, self.obj_noise = dyn, obj_noise
+        self.cue_swap = 0.0  # swap corruption kernel: prob. a training cue shows another target's image
         self.dyn_gen = torch.Generator(device=dev).manual_seed(seed + 12345)
         self.dyn_d, self.dyn_g = torch.ones(n, device=dev), torch.ones(n, device=dev)
         self.dyn_L = torch.zeros(n, dtype=torch.long, device=dev)
@@ -169,10 +178,17 @@ class MultiAttemptEnv:
         self._reset_envs(idx, torch.ones(len(idx), dtype=torch.bool, device=self.dev))
 
     def sample_cues(self, data, m, alpha_max, g=None):
-        """m training cues: (x float noisy, target). alpha ~ U(0, alpha_max) per episode."""
+        """m training cues: (x float noisy, target). alpha ~ U(0, alpha_max) per episode.
+        If self.cue_swap > 0 (swap corruption kernel): with prob cue_swap the cue image is replaced by a random image of
+        another target (clean but wrong); the target is unchanged."""
         x8, y = data
         i = torch.randint(0, len(y), (m,), device=self.dev, generator=g)
-        x = x8[i].float() / 255
+        if self.cue_swap > 0:
+            sw = torch.rand(m, device=self.dev, generator=g) < self.cue_swap
+            xi = torch.where(sw, swap_index(y, y[i], g), i)
+        else:
+            xi = i
+        x = x8[xi].float() / 255
         if alpha_max > 0:
             x = add_noise(x, alpha_max * torch.rand(m, device=self.dev, generator=g), g)
         return x, y[i]

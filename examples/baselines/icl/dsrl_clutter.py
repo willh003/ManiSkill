@@ -7,6 +7,7 @@ Learned: only the noise policy pi(w | ...), w in R^{H x A}; the executed chunk i
   --hist     pi(w | s, h)     + [TFEnc(attempt tokens), k/K]; h = feedback of earlier attempts
              (token = [lifted-object one-hot | timeout | success], as ppo_clutter)
   --train_noise   corrupt(s): cue noise alpha ~ U(0, 1) per meta-episode, shared by all attempts (else clean cues).
+  --corrupt swap --swap_eps e   alternative kernel: with prob e the meta-episode's cue is a clean image of another target.
 Variants (user spec): dsrl-hist-corrupt = --hist --train_noise; dsrl-hist = --hist --no-train_noise;
 dsrl-markov = --no-hist --no-train_noise; ablation dsrl-markov-corrupt = --no-hist --train_noise.
 pi(w) is Gaussian; its mean layer starts ~0 and logstd at 0, so at init it reproduces the base flow (w ~ N(0, I)).
@@ -136,6 +137,10 @@ def parse():
     p.add_argument("--train_noise", action=argparse.BooleanOptionalAction, default=True,
                    help="corrupt(s): training cue noise alpha ~ U(0, 1) per meta-episode")
     p.add_argument("--enc_init", default=None, help="resnet18 cue encoder init (default clutter-img-sanity-resnet18-s{seed})")
+    p.add_argument("--corrupt", choices=["noise", "swap"], default="noise",
+                   help="corruption kernel when --train_noise: noise = blend alpha ~ U(0,1) with noise; swap = with prob "
+                        "--swap_eps the cue is another target's (clean) image")
+    p.add_argument("--swap_eps", type=float, default=0.5)
     p.add_argument("--noise_max", type=float, default=2.0, help="w clipped to +-this before the flow")
     p.add_argument("--flow_steps", type=int, default=None, help="override the flow's Euler steps")
     p.add_argument("--K", type=int, default=4)
@@ -169,7 +174,7 @@ def parse():
     a = p.parse_args()
     a.flow = a.flow or str(LOG_ROOT / "runs" / f"dsrl-flow-clutter-s{a.seed}" / "checkpoints" / "final.pt")
     a.enc_init = a.enc_init or str(LOG_ROOT / "runs" / f"clutter-img-sanity-resnet18-s{a.seed}" / "checkpoints" / "final.pt")
-    variant = ("hist" if a.hist else "markov") + ("-trans" if a.trans else "") + ("-corrupt" if a.train_noise else "")
+    variant = ("hist" if a.hist else "markov") + ("-trans" if a.trans else "") + (("-corrupt" if a.corrupt == "noise" else f"-swap{a.swap_eps:g}") if a.train_noise else "")
     a.name = a.name or f"dsrl-{variant}-s{a.seed}"
     return a
 
@@ -235,7 +240,8 @@ def main():
         torch.save(dict(agent=agent.state_dict(), opt=opt.state_dict(), iter=it, gstep=gstep, args=vars(args)), tmp)
         os.replace(tmp, run.ckpt(name))
 
-    am = 1.0 if args.train_noise else 0.0
+    am = 1.0 if args.train_noise and args.corrupt == "noise" else 0.0
+    E.cue_swap = args.swap_eps if args.train_noise and args.corrupt == "swap" else 0.0
     z = lambda *s, dt=torch.float: torch.zeros(T, n, *s, dtype=dt, device=dev)  # noqa: E731
     b_obs, b_priv, b_cue = z(E.obs_dim), z(pdim), z(*CUE_SHAPE, dt=torch.float16)
     b_trans = z(*E.trans.shape[1:], dt=torch.float16)
