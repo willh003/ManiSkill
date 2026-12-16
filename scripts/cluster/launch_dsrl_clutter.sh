@@ -19,6 +19,7 @@ for v in $variants; do
     hist) fl="--hist --no-train_noise";;
     markov) fl="--no-hist --no-train_noise";;
     markov-corrupt) fl="--no-hist --train_noise";;
+    hist-swapnoise*) fl="--hist --train_noise --corrupt both --swap_eps ${v#hist-swapnoise}";;   # swap w.p. eps, then noise
     hist-swap*) fl="--hist --train_noise --corrupt swap --swap_eps ${v#hist-swap}";;   # e.g. hist-swap0.5
   esac
   name=dsrl-$([ "$tag" = lolip ] || echo "nolip-")$v-s$s
