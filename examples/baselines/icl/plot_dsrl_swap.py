@@ -66,7 +66,7 @@ def main():
                 ax.plot([1, 2, 3, 4], [0, .25, .5, .75], ":", color="#E97BA4", lw=1.2,
                         label="ideal search after wrong cue" if i == 1 else None)
             if not ax.lines:
-                ax.text(2.5, 0.5, "n/a", ha="center", color="#999999")
+                ax.axis("off")
         axs[i, 0].set_ylabel("perf@k")
     for ax in axs[-1]:
         ax.set_xlabel("attempt k")
