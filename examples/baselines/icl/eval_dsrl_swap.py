@@ -1,7 +1,8 @@
 """Evaluate DSRL clutter checkpoints on clean vs. goal-swapped cues (deterministic perf@k, K forced).
 
 Test sets per split (val, test_bg): clean; swap1 = every cue replaced by a clean image of another target (cue always
-wrong, search must recover); swap0.5 = half of the cues swapped. Swaps use a fixed generator, so all runs see the same
+wrong, search must recover); swap0.5 = half of the cues swapped; emb0.5 / emb0.9 = clean cues, but the cue embedding is
+noised as in the --corrupt emb kernel with alpha fixed at 0.5 / 0.9 (eps ~ U[-1,1]^d per meta-episode). Swaps use a fixed generator, so all runs see the same
 cues. Works for the noise-kernel runs (dsrl-nolip-hist-corrupt-*) and the swap-kernel runs (--corrupt swap).
 Usage: python eval_dsrl_swap.py --runs dsrl-nolip-hist-corrupt-s0 ... [--n 2048]
 Output: logs/runs/dsrl-swap-eval/<run>.json  {"<split>/<set>": {perf_at_k, timeout_rate, repeat_rate}}
@@ -34,6 +35,7 @@ def main():
     ap.add_argument("--runs", nargs="+", required=True)
     ap.add_argument("--n", type=int, default=2048)
     ap.add_argument("--num_envs", type=int, default=1024)
+    ap.add_argument("--emb_alphas", type=float, nargs="*", default=[0.5, 0.9])
     a = ap.parse_args()
     out_dir = LOG_ROOT / "runs" / "dsrl-swap-eval"
     os.makedirs(out_dir, exist_ok=True)
@@ -55,10 +57,14 @@ def main():
         agent.load_state_dict(ck["agent"])
         agent.eval()
         agent.stochastic_pick = False
+        E.set_emb_noise(agent.enc.out, 0.0)
         res = {}
         for split in ("val", "test_bg"):
-            for name, (x8, y) in cue_sets(data, split, a.n, dev).items():
+            cs = cue_sets(data, split, a.n, dev)
+            conds = [(nm, xy, None) for nm, xy in cs.items()] + [(f"emb{al:g}", cs["clean"], al) for al in a.emb_alphas]
+            for name, (x8, y), al in conds:
                 torch.manual_seed(0)
+                agent.emb_test = al
                 x = x8.float() / 255
                 parts = [rollout_eval(agent, E, x[i:i + E.n], y[i:i + E.n]) for i in range(0, len(y), E.n)]
                 r = summarize({k: torch.cat([p[k] for p in parts]) for k in parts[0]}, E.K)

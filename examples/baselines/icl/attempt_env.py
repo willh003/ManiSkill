@@ -87,6 +87,11 @@ class MultiAttemptEnv:
         # randomised dynamics (always defined; nominal when dyn is None)
         self.dyn, self.obj_noise = dyn, obj_noise
         self.cue_swap = 0.0  # swap corruption kernel: prob. a training cue shows another target's image
+        # embedding-noise kernel (dsrl --corrupt emb): per meta-episode alpha ~ U(0, emb_alpha_max) and eps ~ U[-1,1]^emb_dim;
+        # the agent uses z' = (1 - alpha) z + alpha eps on its cue embedding. emb_dim = 0 disables.
+        self.emb_dim, self.emb_alpha_max = 0, 0.0
+        self.emb_alpha = torch.zeros(n, device=dev)
+        self.emb_eps = torch.zeros(n, 0, device=dev)
         self.dyn_gen = torch.Generator(device=dev).manual_seed(seed + 12345)
         self.dyn_d, self.dyn_g = torch.ones(n, device=dev), torch.ones(n, device=dev)
         self.dyn_L = torch.zeros(n, dtype=torch.long, device=dev)
@@ -174,8 +179,19 @@ class MultiAttemptEnv:
         self.k[idx] = 0
         self.tok[idx] = 0
         self.tried[idx] = False
+        self.new_emb_noise(idx)
         self.active[idx] = True
         self._reset_envs(idx, torch.ones(len(idx), dtype=torch.bool, device=self.dev))
+
+    def set_emb_noise(self, dim, alpha_max):
+        self.emb_dim, self.emb_alpha_max = dim, alpha_max
+        self.emb_eps = torch.zeros(self.n, dim, device=self.dev)
+
+    def new_emb_noise(self, idx):
+        """Fresh embedding-noise (alpha, eps) for new meta-episodes idx (fixed across their attempts and steps)."""
+        if self.emb_dim:
+            self.emb_alpha[idx] = self.emb_alpha_max * torch.rand(len(idx), device=self.dev)
+            self.emb_eps[idx] = torch.rand(len(idx), self.emb_dim, device=self.dev) * 2 - 1
 
     def sample_cues(self, data, m, alpha_max, g=None):
         """m training cues: (x float noisy, target). alpha ~ U(0, alpha_max) per episode.
@@ -271,6 +287,7 @@ class MultiAttemptEnv:
                 self.k[didx] = 0
                 self.tok[didx] = 0
                 self.tried[didx] = False
+                self.new_emb_noise(didx)
             idx = torch.cat([ridx, didx])
             new = torch.cat([torch.zeros(len(ridx), dtype=torch.bool, device=self.dev),
                              torch.ones(len(didx), dtype=torch.bool, device=self.dev)])

@@ -19,6 +19,7 @@ for v in $variants; do
     hist) fl="--hist --no-train_noise";;
     markov) fl="--no-hist --no-train_noise";;
     markov-corrupt) fl="--no-hist --train_noise";;
+    hist-embnoise) fl="--hist --train_noise --corrupt emb";;   # noise the cue embedding instead of the image
     hist-swapnoise*) fl="--hist --train_noise --corrupt both --swap_eps ${v#hist-swapnoise}";;   # swap w.p. eps, then noise
     hist-swap*) fl="--hist --train_noise --corrupt swap --swap_eps ${v#hist-swap}";;   # e.g. hist-swap0.5
   esac

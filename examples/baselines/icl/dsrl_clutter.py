@@ -8,6 +8,8 @@ Learned: only the noise policy pi(w | ...), w in R^{H x A}; the executed chunk i
              (token = [lifted-object one-hot | timeout | success], as ppo_clutter)
   --train_noise   corrupt(s): cue noise alpha ~ U(0, 1) per meta-episode, shared by all attempts (else clean cues).
   --corrupt swap --swap_eps e   alternative kernel: with prob e the meta-episode's cue is a clean image of another target.
+  --corrupt emb   embedding-noise kernel: the cue embedding z (ResNet -> LN -> tanh, in [-1,1]^50) becomes (1-a) z + a eps,
+                  a ~ U(0,1), eps ~ U[-1,1]^50, both per meta-episode (stored in the rollout buffer, replayed in the update).
 Variants (user spec): dsrl-hist-corrupt = --hist --train_noise; dsrl-hist = --hist --no-train_noise;
 dsrl-markov = --no-hist --no-train_noise; ablation dsrl-markov-corrupt = --no-hist --train_noise.
 pi(w) is Gaussian; its mean layer starts ~0 and logstd at 0, so at init it reproduces the base flow (w ~ N(0, I)).
@@ -58,22 +60,27 @@ class DSRLAgent(nn.Module):
         self.critic = mlp(cd + priv_dim + 1 + K * td, 1, out_std=1.0)
         self.probe = mlp(self.feat_dim, N, n=2, out_std=0.01)
         self.E, self.R, self.stochastic_pick = None, None, False  # stochastic_pick: toggled by ppo_clutter.evaluate (unused)
+        self.emb_test = None  # eval: embedding-noise alpha applied in mean() (eps from E.emb_eps); None = clean
 
     @property
     def flow(self):
         return self._flow[0]
 
-    def feat(self, cue, tok, k, trans=None):
-        z = [self.enc(cue)]
+    def feat(self, cue, tok, k, trans=None, ea=None, ee=None):
+        """ea (B,), ee (B, enc.out): embedding-noise kernel, cue embedding -> (1 - ea) z + ea ee (None = clean)."""
+        e = self.enc(cue)
+        if ea is not None:
+            e = (1 - ea[:, None]) * e + ea[:, None] * ee
+        z = [e]
         if self.hist is not None:
             z += [self.hist(tok, k), (k.float() / self.K)[:, None]]
         if self.trans_enc is not None:
             z.append(self.trans_enc(trans.float().flatten(1)))
         return torch.cat(z, -1)
 
-    def w_mean(self, obs, tfrac, cue, tok, k, trans=None):
+    def w_mean(self, obs, tfrac, cue, tok, k, trans=None, ea=None, ee=None):
         """-> (mean of w (B, H*A), probe logits on detached features)."""
-        f = self.feat(cue, tok, k, trans)
+        f = self.feat(cue, tok, k, trans, ea, ee)
         return self.actor(torch.cat([self.flow.cond(obs, tfrac), f], -1)), self.probe(f.detach())
 
     def dist(self, mean):
@@ -99,7 +106,10 @@ class DSRLAgent(nn.Module):
         ni = R.need(self.E.t).nonzero().squeeze(1)
         ch = None
         if len(ni):
-            wm, pl[ni] = self.w_mean(obs[ni], tfrac[ni], cue[ni], tok[ni], k[ni], self.E.trans[ni])
+            ea = ee = None
+            if self.emb_test is not None:
+                ea, ee = torch.full((len(ni),), float(self.emb_test), device=obs.device), self.E.emb_eps[ni]
+            wm, pl[ni] = self.w_mean(obs[ni], tfrac[ni], cue[ni], tok[ni], k[ni], self.E.trans[ni], ea, ee)
             ch = self.decode(obs[ni], tfrac[ni], wm)
         return R.act(ni, ch), pl
 
@@ -137,9 +147,10 @@ def parse():
     p.add_argument("--train_noise", action=argparse.BooleanOptionalAction, default=True,
                    help="corrupt(s): training cue noise alpha ~ U(0, 1) per meta-episode")
     p.add_argument("--enc_init", default=None, help="resnet18 cue encoder init (default clutter-img-sanity-resnet18-s{seed})")
-    p.add_argument("--corrupt", choices=["noise", "swap", "both"], default="noise",
+    p.add_argument("--corrupt", choices=["noise", "swap", "both", "emb"], default="noise",
                    help="corruption kernel when --train_noise: noise = blend alpha ~ U(0,1) with noise; swap = with prob "
-                        "--swap_eps the cue is another target's (clean) image; both = swap w.p. --swap_eps, then noise on every cue")
+                        "--swap_eps the cue is another target's (clean) image; both = swap w.p. --swap_eps, then noise on every cue; emb = noise the cue embedding instead: "
+                        "z' = (1 - alpha) z + alpha eps, alpha ~ U(0,1), eps ~ U[-1,1]^d, per meta-episode")
     p.add_argument("--swap_eps", type=float, default=0.5)
     p.add_argument("--noise_max", type=float, default=2.0, help="w clipped to +-this before the flow")
     p.add_argument("--flow_steps", type=int, default=None, help="override the flow's Euler steps")
@@ -174,7 +185,7 @@ def parse():
     a = p.parse_args()
     a.flow = a.flow or str(LOG_ROOT / "runs" / f"dsrl-flow-clutter-s{a.seed}" / "checkpoints" / "final.pt")
     a.enc_init = a.enc_init or str(LOG_ROOT / "runs" / f"clutter-img-sanity-resnet18-s{a.seed}" / "checkpoints" / "final.pt")
-    variant = ("hist" if a.hist else "markov") + ("-trans" if a.trans else "") + ({"noise": "-corrupt", "swap": f"-swap{a.swap_eps:g}", "both": f"-swapnoise{a.swap_eps:g}"}[a.corrupt] if a.train_noise else "")
+    variant = ("hist" if a.hist else "markov") + ("-trans" if a.trans else "") + ({"noise": "-corrupt", "swap": f"-swap{a.swap_eps:g}", "both": f"-swapnoise{a.swap_eps:g}", "emb": "-embnoise"}[a.corrupt] if a.train_noise else "")
     a.name = a.name or f"dsrl-{variant}-s{a.seed}"
     return a
 
@@ -242,10 +253,13 @@ def main():
 
     am = 1.0 if args.train_noise and args.corrupt in ("noise", "both") else 0.0
     E.cue_swap = args.swap_eps if args.train_noise and args.corrupt in ("swap", "both") else 0.0
+    emb = args.train_noise and args.corrupt == "emb"
+    E.set_emb_noise(agent.enc.out, 1.0 if emb else 0.0)
     z = lambda *s, dt=torch.float: torch.zeros(T, n, *s, dtype=dt, device=dev)  # noqa: E731
     b_obs, b_priv, b_cue = z(E.obs_dim), z(pdim), z(*CUE_SHAPE, dt=torch.float16)
     b_trans = z(*E.trans.shape[1:], dt=torch.float16)
     b_tok, b_k, b_t, b_tgt = z(K, E.TD), z(dt=torch.long), z(), z(dt=torch.long)
+    b_ea, b_ee = z(), z(agent.enc.out)
     b_w, b_logp, b_r, b_done, b_v, b_dec = z(agent.H * agent.A), z(), z(), z(), z(), z()
 
     def restart_training():
@@ -270,9 +284,11 @@ def main():
                 b_obs[s], b_priv[s], b_cue[s], b_trans[s] = E.obs, priv(), E.cue.half(), E.trans.half()
                 b_tok[s], b_k[s], b_t[s], b_tgt[s] = E.tok, E.k, E.t_frac(), E.target
                 b_dec[s] = need.float()
+                b_ea[s], b_ee[s] = E.emb_alpha, E.emb_eps
                 ch = None
                 if len(ni):
-                    wm, _ = agent.w_mean(E.obs[ni], E.t_frac()[ni], E.cue[ni], E.tok[ni], E.k[ni], E.trans[ni])
+                    wm, _ = agent.w_mean(E.obs[ni], E.t_frac()[ni], E.cue[ni], E.tok[ni], E.k[ni], E.trans[ni],
+                                         *((E.emb_alpha[ni], E.emb_eps[ni]) if emb else (None, None)))
                     dist = agent.dist(wm)
                     w = dist.sample()
                     b_w[s, ni], b_logp[s, ni] = w, dist.log_prob(w).sum(1)
@@ -304,6 +320,7 @@ def main():
         fl = lambda x: x.reshape(T * n, *x.shape[2:])[sel]  # noqa: E731
         f_obs, f_priv, f_cue, f_tok, f_k, f_t, f_tgt = (fl(x) for x in (b_obs, b_priv, b_cue, b_tok, b_k, b_t, b_tgt))
         f_trans = fl(b_trans)
+        f_ea, f_ee = fl(b_ea), fl(b_ee)
         f_w, f_lp, f_adv, f_ret = fl(b_w), fl(b_logp), fl(adv), fl(ret)
         B = len(f_w)
         mb = max(1, B // args.num_minibatches)
@@ -317,7 +334,8 @@ def main():
                 j = perm[i0:i0 + mb]
                 loss = torch.zeros((), device=dev)
                 if not warm:
-                    wm, pl = agent.w_mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j], f_trans[j])
+                    wm, pl = agent.w_mean(f_obs[j], f_t[j], f_cue[j].float(), f_tok[j], f_k[j], f_trans[j],
+                                          *((f_ea[j], f_ee[j]) if emb else (None, None)))
                     d_ = agent.dist(wm)
                     logratio = d_.log_prob(f_w[j]).sum(1) - f_lp[j]
                     ratio = logratio.exp()
