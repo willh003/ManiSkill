@@ -1,7 +1,8 @@
-"""perf@k vs k for the cue-corruption kernels (noise / swap / swap+noise) under clean, noisy and goal-swapped test cues.
+"""perf@k vs k for the cue-corruption kernels (noise / swap / swap+noise / embedding noise) under clean, noisy, goal-swapped
+and embedding-noised test cues.
 
-Rows: val, test_bg. Columns: clean | noisy (alpha ~ U(0,1)) | alpha = 0.9 (test_bg only) | swap0.5 | swap1.
-Clean and swap columns: logs/runs/dsrl-swap-eval/<run>.json (eval_dsrl_swap.py). Noisy columns: each run's results.json.
+Rows: val, test_bg. Columns: clean | noisy (alpha ~ U(0,1)) | alpha = 0.9 (test_bg only) | swap0.5 | swap1 | emb0.5 | emb0.9.
+Clean, swap and emb columns: logs/runs/dsrl-swap-eval/<run>.json (eval_dsrl_swap.py). Noisy columns: each run's results.json.
 Line = seed mean, band = seed min-max. Arms with no files are skipped.
 Output: logs/plots/dsrl_swap.png
 """
@@ -16,6 +17,7 @@ import numpy as np  # noqa: E402
 from ppo_clutter import LOG_ROOT  # noqa: E402
 
 ARMS = [  # (run prefix, label, color, linestyle)
+    ("dsrl-nolip-hist-embnoise", "hist, embedding noise", "#0E7A51", "-"),
     ("dsrl-nolip-hist-swapnoise0.5", "hist, swap 0.5 + noise", "#B84A0A", "-"),
     ("dsrl-nolip-hist-swap0.5", "hist, swap 0.5", "#124690", "-"),
     ("dsrl-nolip-hist-swap0.25", "hist, swap 0.25", "#7FA3D6", "-"),
@@ -23,13 +25,14 @@ ARMS = [  # (run prefix, label, color, linestyle)
     ("dsrl-nolip-markov-corrupt", "Markov, noise", "#BBBBBB", "--"),
 ]
 COLS = [("clean", "clean cue"), ("noisy", "noisy cue (alpha ~ U(0,1))"), ("a0.9", "noisy cue (alpha = 0.9)"),
-        ("swap0.5", "goal swapped w.p. 0.5"), ("swap1", "goal always swapped")]
+        ("swap0.5", "goal swapped w.p. 0.5"), ("swap1", "goal always swapped"),
+        ("emb0.5", "embedding noise (alpha = 0.5)"), ("emb0.9", "embedding noise (alpha = 0.9)")]
 ROWS = ["val", "test_bg"]
 SEEDS = [0, 1]
 
 
 def perf(prefix, s, split, col):
-    if col in ("clean", "swap0.5", "swap1"):
+    if col in ("clean", "swap0.5", "swap1", "emb0.5", "emb0.9"):
         f = LOG_ROOT / "runs" / "dsrl-swap-eval" / f"{prefix}-s{s}.json"
         key = f"{split}/{col}"
         r = json.load(open(f)) if f.exists() else {}
@@ -76,7 +79,7 @@ def main():
             if b not in lab:
                 h.append(a)
                 lab.append(b)
-    fig.legend(h, lab, loc="lower center", ncol=3, fontsize=9, frameon=False)
+    fig.legend(h, lab, loc="lower center", ncol=4, fontsize=9, frameon=False)
     fig.suptitle("DSRL clutter: cue-corruption kernel during training vs. test cue condition (perf@k)\n"
                  "line = seed mean, band = seed min-max", fontsize=11)
     fig.tight_layout(rect=(0, 0.09, 1, 1))
